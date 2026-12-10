@@ -25,16 +25,19 @@ app.all("/mcp", async (req, res) => {
           return { content: [{ type: "text", text: "Error: GEMINI_API_KEY Render mein set nahi hai." }] };
         }
 
-        const geminiEndpoint = [
+        const geminiUrl = [
           "https://generativelanguage",
-          "about:sanitized",
-          "gemini-2.5-pro:generateContent?key=",
-          encodeURIComponent(apiKey),
+          ".googleapis.com",
+          "/v1beta/models/",
+          "gemini-2.5-pro:generateContent",
         ].join("");
 
-        const response = await fetch(geminiEndpoint, {
+        const response = await fetch(geminiUrl, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
           }),
@@ -55,7 +58,7 @@ app.all("/mcp", async (req, res) => {
     }
   );
 
-  // 2. DeepSeek Reasoning Tool (deepseek-reasoner / R1)
+  // 2. DeepSeek Reasoning Tool (deepseek-reasoner)
   server.tool(
     "ask_deepseek",
     "Ask DeepSeek Reasoner (R1) for quantitative logic, edge-case checking, or debate",
@@ -67,12 +70,13 @@ app.all("/mcp", async (req, res) => {
           return { content: [{ type: "text", text: "Error: DEEPSEEK_API_KEY Render mein set nahi hai." }] };
         }
 
-        const deepseekEndpoint = [
+        const deepseekUrl = [
           "https://api",
-          "about:sanitized",
+          ".deepseek.com",
+          "/chat/completions",
         ].join("");
 
-        const response = await fetch(deepseekEndpoint, {
+        const response = await fetch(deepseekUrl, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
