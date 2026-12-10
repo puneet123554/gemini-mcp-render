@@ -18,18 +18,32 @@ app.all("/mcp", async (req, res) => {
     "Ask Google Gemini for a second opinion, analysis, or problem solving",
     { prompt: z.string().describe("The question or problem for Gemini") },
     async ({ prompt }) => {
-      const apiKey = process.env.GEMINI_API_KEY;
-      const url = "https://googleapis.com" + apiKey;
-      
-      const response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
-      });
-      
-      const data = await response.json();
-      const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || JSON.stringify(data);
-      return { content: [{ type: "text", text: reply }] };
+      try {
+        const apiKey = process.env.GEMINI_API_KEY?.trim();
+        if (!apiKey) {
+          return { content: [{ type: "text", text: "Error: GEMINI_API_KEY Render mein set nahi hai." }] };
+        }
+
+        const url = `https://googleapis.com{apiKey}`;
+
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+        });
+
+        const data = await response.json();
+        if (!response.ok) {
+          console.error("Gemini API Error:", JSON.stringify(data));
+          return { content: [{ type: "text", text: `Gemini API Error: ${data?.error?.message || JSON.stringify(data)}` }] };
+        }
+
+        const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || "Koi jawab nahi mila.";
+        return { content: [{ type: "text", text: reply }] };
+      } catch (err) {
+        console.error("Fetch Exception:", err);
+        return { content: [{ type: "text", text: `Server Error: ${err.message}` }] };
+      }
     }
   );
 
@@ -40,4 +54,3 @@ app.all("/mcp", async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`MCP Server running on port ${PORT}`));
-    
