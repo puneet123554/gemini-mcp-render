@@ -24,9 +24,11 @@ app.all("/mcp", async (req, res) => {
           return { content: [{ type: "text", text: "Error: GEMINI_API_KEY Render mein set nahi hai." }] };
         }
 
-        const url = `https://googleapis.com{apiKey}`;
+        const baseUrl = "https://generativelanguage.googleapis.com";
+        const path = "/v1beta/models/gemini-2.5-flash:generateContent";
+        const fullUrl = `${baseUrl}${path}?key=${encodeURIComponent(apiKey)}`;
 
-        const response = await fetch(url, {
+        const response = await fetch(fullUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
@@ -35,14 +37,16 @@ app.all("/mcp", async (req, res) => {
         const data = await response.json();
         if (!response.ok) {
           console.error("Gemini API Error:", JSON.stringify(data));
-          return { content: [{ type: "text", text: `Gemini API Error: ${data?.error?.message || JSON.stringify(data)}` }] };
+          return {
+            content: [{ type: "text", text: `Gemini API Error (${response.status}): ${data?.error?.message || JSON.stringify(data)}` }],
+          };
         }
 
         const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || "Koi jawab nahi mila.";
         return { content: [{ type: "text", text: reply }] };
       } catch (err) {
         console.error("Fetch Exception:", err);
-        return { content: [{ type: "text", text: `Server Error: ${err.message}` }] };
+        return { content: [{ type: "text", text: `Server Error: ${err.message} (${err.cause?.message || "no cause"})` }] };
       }
     }
   );
@@ -54,3 +58,4 @@ app.all("/mcp", async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`MCP Server running on port ${PORT}`));
+          
