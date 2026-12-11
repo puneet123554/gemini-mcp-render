@@ -58,32 +58,32 @@ app.all("/mcp", async (req, res) => {
     }
   );
 
-  // 2. DeepSeek Reasoning Tool (deepseek-reasoner)
+  // 2. Mistral Reasoning Tool (magistral-medium-latest)
   server.tool(
-    "ask_deepseek",
-    "Ask DeepSeek Reasoner (R1) for quantitative logic, edge-case checking, or debate",
-    { prompt: z.string().describe("Trading setup, data, or other AIs' arguments for DeepSeek to critique") },
+    "ask_mistral",
+    "Ask Mistral Reasoning AI for quantitative logic, edge-case checking, or debate",
+    { prompt: z.string().describe("Trading setup, data, or other AIs' arguments for Mistral to critique") },
     async ({ prompt }) => {
       try {
-        const apiKey = process.env.DEEPSEEK_API_KEY?.trim();
+        const apiKey = process.env.MISTRAL_API_KEY?.trim();
         if (!apiKey) {
-          return { content: [{ type: "text", text: "Error: DEEPSEEK_API_KEY Render mein set nahi hai." }] };
+          return { content: [{ type: "text", text: "Error: MISTRAL_API_KEY Render mein set nahi hai." }] };
         }
 
-        const deepseekUrl = [
+        const mistralUrl = [
           "https://api",
-          ".deepseek.com",
-          "/chat/completions",
+          ".mistral.ai",
+          "/v1/chat/completions",
         ].join("");
 
-        const response = await fetch(deepseekUrl, {
+        const response = await fetch(mistralUrl, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             "Authorization": `Bearer ${apiKey}`,
           },
           body: JSON.stringify({
-            model: "deepseek-reasoner",
+            model: "magistral-medium-latest",
             messages: [{ role: "user", content: prompt }],
           }),
         });
@@ -91,14 +91,14 @@ app.all("/mcp", async (req, res) => {
         const data = await response.json();
         if (!response.ok) {
           return {
-            content: [{ type: "text", text: `DeepSeek API Error (${response.status}): ${data?.error?.message || JSON.stringify(data)}` }],
+            content: [{ type: "text", text: `Mistral API Error (${response.status}): ${data?.error?.message || JSON.stringify(data)}` }],
           };
         }
 
-        const reply = data?.choices?.[0]?.message?.content || "DeepSeek se koi jawab nahi mila.";
+        const reply = data?.choices?.[0]?.message?.content || "Mistral se koi jawab nahi mila.";
         return { content: [{ type: "text", text: reply }] };
       } catch (err) {
-        return { content: [{ type: "text", text: `DeepSeek Server Error: ${err.message}` }] };
+        return { content: [{ type: "text", text: `Mistral Server Error: ${err.message}` }] };
       }
     }
   );
