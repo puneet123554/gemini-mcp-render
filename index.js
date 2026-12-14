@@ -1,0 +1,2112 @@
+import express from "express";
+import crypto from "crypto";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
+
+const app = express();
+app.use(express.json());
+
+app.get("/", (req, res) => {
+  res.send("Claude + Gemini + DeepSeek + Crypto Market MCP Server v3.1 is Live!");
+});
+
+// =====================================================================
+// CONFIG
+// =====================================================================
+const HOSTS = {
+  binanceSpot: ["https://data-api", ".binance", ".vision"].join(""),
+  binanceFutures: ["https://fapi", ".binance", ".com"].join(""),
+  bybit: ["https://api", ".bybit", ".com"].join(""),
+};
+
+const INTERVALS = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M"];
+
+const INTERVAL_MS = {
+  "1m": 60e3, "3m": 180e3, "5m": 300e3, "15m": 900e3, "30m": 1800e3,
+  "1h": 3600e3, "2h": 7200e3, "4h": 14400e3, "6h": 21600e3, "8h": 28800e3, "12h": 43200e3,
+  "1d": 86400e3, "3d": 259200e3, "1w": 604800e3, "1M": 2678400e3,
+};
+
+const BYBIT_INTERVAL = {
+  "1m": "1", "3m": "3", "5m": "5", "15m": "15", "30m": "30",
+  "1h": "60", "2h": "120", "4h": "240", "6h": "360", "12h": "720",
+  "1d": "D", "1w": "W", "1M": "M",
+};
+
+const STABLE_BASES = new Set([
+  "USDC", "FDUSD", "TUSD", "USDP", "USDE", "USD1", "DAI", "BUSD", "EUR", "EURI", "AEUR", "GBP", "TRY", "BRL", "XUSD", "RLUSD",
+]);
+
+// =====================================================================
+// TECHNICAL ANALYSIS ENGINE (pure functions, no network)
+// =====================================================================
+// ===== TA START =====
+const lastOf = (arr) => arr[arr.length - 1];
+const sig = (x, n = 6) => (x === null || x === undefined || !Number.isFinite(x) ? null : Number(x.toPrecision(n)));
+const fmt = (t) => new Date(t).toISOString().slice(0, 16).replace("T", " ");
+const mean = (a) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : null);
+const stdev = (a) => {
+  if (a.length < 2) return null;
+  const m = mean(a);
+  return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / a.length);
+};
+
+function pctRank(series, value, lookback = 100) {
+  const vals = series.slice(-lookback).filter((v) => v !== null && Number.isFinite(v));
+  if (vals.length < 20 || value === null || value === undefined) return null;
+  return Math.round((vals.filter((v) => v <= value).length / vals.length) * 100);
+}
+
+function ema(values, period) {
+  const out = new Array(values.length).fill(null);
+  const start = values.findIndex((v) => v !== null && v !== undefined);
+  if (start < 0 || values.length - start < period) return out;
+  let sum = 0;
+  for (let i = start; i < start + period; i++) sum += values[i];
+  let prev = sum / period;
+  out[start + period - 1] = prev;
+  const k = 2 / (period + 1);
+  for (let i = start + period; i < values.length; i++) {
+    prev = values[i] * k + prev * (1 - k);
+    out[i] = prev;
+  }
+  return out;
+}
+
+function rsi(closes, period = 14) {
+  const out = new Array(closes.length).fill(null);
+  if (closes.length <= period) return out;
+  let g = 0, l = 0;
+  for (let i = 1; i <= period; i++) {
+    const d = closes[i] - closes[i - 1];
+    g += Math.max(d, 0);
+    l += Math.max(-d, 0);
+  }
+  let ag = g / period, al = l / period;
+  out[period] = al === 0 ? 100 : 100 - 100 / (1 + ag / al);
+  for (let i = period + 1; i < closes.length; i++) {
+    const d = closes[i] - closes[i - 1];
+    ag = (ag * (period - 1) + Math.max(d, 0)) / period;
+    al = (al * (period - 1) + Math.max(-d, 0)) / period;
+    out[i] = al === 0 ? 100 : 100 - 100 / (1 + ag / al);
+  }
+  return out;
+}
+
+function trAt(cs, i) {
+  if (i === 0) return cs[0].h - cs[0].l;
+  return Math.max(cs[i].h - cs[i].l, Math.abs(cs[i].h - cs[i - 1].c), Math.abs(cs[i].l - cs[i - 1].c));
+}
+
+function atr(cs, period = 14) {
+  const out = new Array(cs.length).fill(null);
+  if (cs.length <= period) return out;
+  let sum = 0;
+  for (let i = 1; i <= period; i++) sum += trAt(cs, i);
+  let prev = sum / period;
+  out[period] = prev;
+  for (let i = period + 1; i < cs.length; i++) {
+    prev = (prev * (period - 1) + trAt(cs, i)) / period;
+    out[i] = prev;
+  }
+  return out;
+}
+
+function adx(cs, period = 14) {
+  const n = cs.length;
+  const adxArr = new Array(n).fill(null), pdi = new Array(n).fill(null), mdi = new Array(n).fill(null);
+  if (n < period * 2 + 1) return { adx: adxArr, pdi, mdi };
+  const tr = [0], pdm = [0], mdm = [0];
+  for (let i = 1; i < n; i++) {
+    const up = cs[i].h - cs[i - 1].h;
+    const down = cs[i - 1].l - cs[i].l;
+    pdm.push(up > down && up > 0 ? up : 0);
+    mdm.push(down > up && down > 0 ? down : 0);
+    tr.push(trAt(cs, i));
+  }
+  let trS = 0, pS = 0, mS = 0;
+  for (let i = 1; i <= period; i++) { trS += tr[i]; pS += pdm[i]; mS += mdm[i]; }
+  const dx = new Array(n).fill(null);
+  const calc = (i) => {
+    const p = trS ? (100 * pS) / trS : 0;
+    const m = trS ? (100 * mS) / trS : 0;
+    pdi[i] = p; mdi[i] = m;
+    dx[i] = p + m ? (100 * Math.abs(p - m)) / (p + m) : 0;
+  };
+  calc(period);
+  for (let i = period + 1; i < n; i++) {
+    trS = trS - trS / period + tr[i];
+    pS = pS - pS / period + pdm[i];
+    mS = mS - mS / period + mdm[i];
+    calc(i);
+  }
+  let sum = 0;
+  for (let i = period; i < 2 * period; i++) sum += dx[i];
+  let prev = sum / period;
+  adxArr[2 * period - 1] = prev;
+  for (let i = 2 * period; i < n; i++) {
+    prev = (prev * (period - 1) + dx[i]) / period;
+    adxArr[i] = prev;
+  }
+  return { adx: adxArr, pdi, mdi };
+}
+
+function macd(closes) {
+  const e12 = ema(closes, 12), e26 = ema(closes, 26);
+  const line = closes.map((_, i) => (e12[i] !== null && e26[i] !== null ? e12[i] - e26[i] : null));
+  const signal = ema(line, 9);
+  const hist = line.map((v, i) => (v !== null && signal[i] !== null ? v - signal[i] : null));
+  return { line, signal, hist };
+}
+
+function bollinger(closes, period = 20, mult = 2) {
+  const n = closes.length;
+  const mid = new Array(n).fill(null), up = new Array(n).fill(null), lo = new Array(n).fill(null), bw = new Array(n).fill(null);
+  for (let i = period - 1; i < n; i++) {
+    let s = 0;
+    for (let j = i - period + 1; j <= i; j++) s += closes[j];
+    const m = s / period;
+    let v = 0;
+    for (let j = i - period + 1; j <= i; j++) v += (closes[j] - m) ** 2;
+    const sd = Math.sqrt(v / period);
+    mid[i] = m; up[i] = m + mult * sd; lo[i] = m - mult * sd;
+    bw[i] = m ? ((2 * mult * sd) / m) * 100 : null;
+  }
+  return { mid, up, lo, bw };
+}
+
+function linFit(points) {
+  const n = points.length;
+  let sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (const p of points) { sx += p.x; sy += p.y; sxx += p.x * p.x; sxy += p.x * p.y; }
+  const d = n * sxx - sx * sx;
+  if (d === 0) return { slope: 0, intercept: sy / n };
+  const slope = (n * sxy - sx * sy) / d;
+  return { slope, intercept: (sy - slope * sx) / n };
+}
+
+// Fractal swing highs/lows. raw = every swing, alt = alternating H/L zigzag
+function findSwings(cs, k = 3) {
+  const raw = [];
+  for (let i = k; i < cs.length - k; i++) {
+    let isHigh = true, isLow = true;
+    for (let j = 1; j <= k; j++) {
+      if (!(cs[i].h > cs[i - j].h) || !(cs[i].h >= cs[i + j].h)) isHigh = false;
+      if (!(cs[i].l < cs[i - j].l) || !(cs[i].l <= cs[i + j].l)) isLow = false;
+    }
+    if (isHigh) raw.push({ i, price: cs[i].h, type: "H" });
+    if (isLow) raw.push({ i, price: cs[i].l, type: "L" });
+  }
+  raw.sort((a, b) => a.i - b.i);
+  const alt = [];
+  for (const s of raw) {
+    const prev = lastOf(alt);
+    if (prev && prev.type === s.type) {
+      if ((s.type === "H" && s.price > prev.price) || (s.type === "L" && s.price < prev.price)) alt[alt.length - 1] = s;
+    } else alt.push(s);
+  }
+  return { raw, alt };
+}
+
+function supportResistance(cs, rawSwings, A, price) {
+  const n = cs.length;
+  const tol = Math.max(A * 0.5, price * 0.001);
+  const pts = rawSwings.map((s) => ({ price: s.price, i: s.i })).sort((a, b) => a.price - b.price);
+  const clusters = [];
+  for (const p of pts) {
+    const c = lastOf(clusters);
+    if (c && Math.abs(p.price - c.sum / c.touches) <= tol) {
+      c.sum += p.price; c.touches++; c.lastI = Math.max(c.lastI, p.i);
+    } else clusters.push({ sum: p.price, touches: 1, lastI: p.i });
+  }
+  const levels = clusters.map((c) => ({ level: c.sum / c.touches, touches: c.touches, ago: n - 1 - c.lastI }));
+  const dist = (l) => Math.abs(l.level - price);
+  const sup = levels.filter((l) => l.level < price).sort((a, b) => dist(a) - dist(b));
+  const res = levels.filter((l) => l.level >= price).sort((a, b) => dist(a) - dist(b));
+  const pick = (arr) => {
+    const strong = arr.filter((l) => l.touches >= 2);
+    const weak = arr.filter((l) => l.touches < 2);
+    return [...strong.slice(0, 3), ...weak.slice(0, Math.max(0, 2 - strong.length))];
+  };
+  const shape = (l) => ({
+    level: sig(l.level),
+    touches: l.touches,
+    strength: l.touches >= 4 ? "strong" : l.touches >= 2 ? "moderate" : "weak",
+    distance_pct: sig((dist(l) / price) * 100, 3),
+    distance_atr: sig(dist(l) / A, 3),
+    last_touch_candles_ago: l.ago,
+  });
+  return {
+    cluster_tolerance: sig(tol),
+    supports: pick(sup).map(shape),
+    resistances: pick(res).map(shape),
+    period_high: sig(Math.max(...cs.map((c) => c.h))),
+    period_low: sig(Math.min(...cs.map((c) => c.l))),
+  };
+}
+
+function detectCandlePatterns(cs, atrArr, lookback = 5) {
+  const n = cs.length;
+  const out = [];
+  const body = (c) => Math.abs(c.c - c.o);
+  const rng = (c) => c.h - c.l;
+  const up = (c) => c.h - Math.max(c.o, c.c);
+  const lo = (c) => Math.min(c.o, c.c) - c.l;
+  const bull = (c) => c.c > c.o;
+  const bear = (c) => c.c < c.o;
+  const ctxAt = (i) => {
+    if (i < 6) return "none";
+    const a = atrArr[i] || lastOf(atrArr);
+    const mv = (cs[i - 1].c - cs[i - 6].c) / a;
+    return mv > 1.5 ? "uptrend" : mv < -1.5 ? "downtrend" : "none";
+  };
+
+  for (let i = Math.max(2, n - lookback); i < n; i++) {
+    const c = cs[i], p = cs[i - 1], a = cs[i - 2];
+    const A = atrArr[i] || lastOf(atrArr);
+    const ctx = ctxAt(i);
+    const add = (pattern, bias, note) =>
+      out.push({ candles_ago: n - 1 - i, time: fmt(c.t), pattern, bias, prior_trend: ctx, ...(note ? { note } : {}) });
+    const r = rng(c);
+    if (r <= 0) continue;
+    const b = body(c);
+
+    // ---- single candle ----
+    if (b <= 0.1 * r) {
+      if (lo(c) >= 0.6 * r && up(c) <= 0.1 * r) add("Dragonfly Doji", ctx === "downtrend" ? "bullish" : "neutral");
+      else if (up(c) >= 0.6 * r && lo(c) <= 0.1 * r) add("Gravestone Doji", ctx === "uptrend" ? "bearish" : "neutral");
+      else add(up(c) >= 0.35 * r && lo(c) >= 0.35 * r ? "Long-legged Doji" : "Doji", "neutral", "indecision");
+    } else if (r >= 0.5 * A && lo(c) >= 2 * b && up(c) <= 0.25 * r) {
+      if (ctx === "downtrend") add("Hammer", "bullish");
+      else if (ctx === "uptrend") add("Hanging Man", "bearish");
+      else add("Hammer-shaped candle", "neutral", "no clear prior trend");
+    } else if (r >= 0.5 * A && up(c) >= 2 * b && lo(c) <= 0.25 * r) {
+      if (ctx === "uptrend") add("Shooting Star", "bearish");
+      else if (ctx === "downtrend") add("Inverted Hammer", "bullish");
+      else add("Long upper-wick candle", "neutral", "rejection from highs, no clear prior trend");
+    } else if (b >= 0.9 * r && r >= 0.8 * A) {
+      add(bull(c) ? "Bullish Marubozu" : "Bearish Marubozu", bull(c) ? "bullish" : "bearish", "strong momentum candle");
+    } else if (b <= 0.3 * r && up(c) >= 0.25 * r && lo(c) >= 0.25 * r) {
+      add("Spinning Top", "neutral", "indecision");
+    }
+
+    // ---- two candle ----
+    const bp = body(p);
+    if (bp >= 0.3 * A && b >= 0.5 * A) {
+      if (bear(p) && bull(c) && c.o <= p.c && c.c >= p.o && b > bp) add("Bullish Engulfing", "bullish");
+      if (bull(p) && bear(c) && c.o >= p.c && c.c <= p.o && b > bp) add("Bearish Engulfing", "bearish");
+    }
+    if (bp >= 0.5 * A && b >= 0.4 * A) {
+      const mid = (p.o + p.c) / 2;
+      if (bear(p) && bull(c) && c.o < p.c && c.c > mid && c.c < p.o) add("Piercing Line", "bullish");
+      if (bull(p) && bear(c) && c.o > p.c && c.c < mid && c.c > p.o) add("Dark Cloud Cover", "bearish");
+    }
+    if (bp >= 0.6 * A && b < 0.6 * bp) {
+      if (bear(p) && bull(c) && c.o >= p.c && c.c <= p.o) add("Bullish Harami", "bullish");
+      if (bull(p) && bear(c) && c.o <= p.c && c.c >= p.o) add("Bearish Harami", "bearish");
+    }
+    const tt = 0.1 * A;
+    if (Math.abs(p.h - c.h) <= tt && bull(p) && bear(c) && ctx === "uptrend") add("Tweezer Top", "bearish");
+    if (Math.abs(p.l - c.l) <= tt && bear(p) && bull(c) && ctx === "downtrend") add("Tweezer Bottom", "bullish");
+    if (c.h < p.h && c.l > p.l) add("Inside Bar", "neutral", "compression - watch break of previous candle high/low");
+
+    // ---- three candle ----
+    const ba = body(a);
+    if (bear(a) && ba >= 0.5 * A && bp <= 0.35 * ba && Math.max(p.o, p.c) <= a.c + 0.1 * A && bull(c) && c.c > (a.o + a.c) / 2)
+      add("Morning Star", "bullish");
+    if (bull(a) && ba >= 0.5 * A && bp <= 0.35 * ba && Math.min(p.o, p.c) >= a.c - 0.1 * A && bear(c) && c.c < (a.o + a.c) / 2)
+      add("Evening Star", "bearish");
+    if (
+      bull(a) && bull(p) && bull(c) && p.c > a.c && c.c > p.c &&
+      p.o >= a.o && p.o <= a.c && c.o >= p.o && c.o <= p.c &&
+      [a, p, c].every((x) => body(x) >= 0.4 * A && up(x) <= 0.5 * body(x))
+    ) add("Three White Soldiers", "bullish");
+    if (
+      bear(a) && bear(p) && bear(c) && p.c < a.c && c.c < p.c &&
+      p.o <= a.o && p.o >= a.c && c.o <= p.o && c.o >= p.c &&
+      [a, p, c].every((x) => body(x) >= 0.4 * A && lo(x) <= 0.5 * body(x))
+    ) add("Three Black Crows", "bearish");
+  }
+  out.sort((x, y) => x.candles_ago - y.candles_ago);
+  // sliding 3-candle patterns repeat on consecutive candles - keep only the most recent occurrence
+  const seen = new Set();
+  return out.filter((p) => {
+    if (p.pattern !== "Three White Soldiers" && p.pattern !== "Three Black Crows") return true;
+    if (seen.has(p.pattern)) return false;
+    seen.add(p.pattern);
+    return true;
+  });
+}
+
+function detectChartPatterns(cs, alt, A) {
+  const n = cs.length;
+  const price = cs[n - 1].c;
+  const out = [];
+  const H = alt.filter((s) => s.type === "H");
+  const L = alt.filter((s) => s.type === "L");
+  const eqTol = Math.max(0.6 * A, price * 0.002);
+  const maxHighSince = (i) => Math.max(...cs.slice(i).map((c) => c.h));
+  const minLowSince = (i) => Math.min(...cs.slice(i).map((c) => c.l));
+  const between = (a, b, type) => alt.filter((s) => s.type === type && s.i > a.i && s.i < b.i);
+
+  // ---- Triple Top / Triple Bottom ----
+  let hasTripleTop = false, hasTripleBottom = false;
+  if (H.length >= 3) {
+    const t3 = H.slice(-3);
+    const ps = t3.map((s) => s.price);
+    const m1 = between(t3[0], t3[1], "L"), m2 = between(t3[1], t3[2], "L");
+    if (m1.length && m2.length && Math.max(...ps) - Math.min(...ps) <= 1.5 * eqTol && n - 1 - t3[2].i <= 50 && maxHighSince(t3[2].i) <= Math.max(...ps) + eqTol) {
+      const neck = Math.min(...m1.map((s) => s.price), ...m2.map((s) => s.price));
+      const top = ps.reduce((x, y) => x + y, 0) / 3;
+      if (top - neck >= 1.5 * A) {
+        hasTripleTop = true;
+        out.push({ pattern: "Triple Top", bias: "bearish", status: price < neck ? "confirmed (neckline broken)" : "forming (neckline not broken yet)", confidence: "medium", levels: { tops: ps.map((v) => sig(v)), neckline: sig(neck), measured_target: sig(neck - (top - neck)) } });
+      }
+    }
+  }
+  if (L.length >= 3) {
+    const t3 = L.slice(-3);
+    const ps = t3.map((s) => s.price);
+    const m1 = between(t3[0], t3[1], "H"), m2 = between(t3[1], t3[2], "H");
+    if (m1.length && m2.length && Math.max(...ps) - Math.min(...ps) <= 1.5 * eqTol && n - 1 - t3[2].i <= 50 && minLowSince(t3[2].i) >= Math.min(...ps) - eqTol) {
+      const neck = Math.max(...m1.map((s) => s.price), ...m2.map((s) => s.price));
+      const bot = ps.reduce((x, y) => x + y, 0) / 3;
+      if (neck - bot >= 1.5 * A) {
+        hasTripleBottom = true;
+        out.push({ pattern: "Triple Bottom", bias: "bullish", status: price > neck ? "confirmed (neckline broken)" : "forming (neckline not broken yet)", confidence: "medium", levels: { bottoms: ps.map((v) => sig(v)), neckline: sig(neck), measured_target: sig(neck + (neck - bot)) } });
+      }
+    }
+  }
+
+  // ---- Double Top ----
+  if (!hasTripleTop && H.length >= 2) {
+    const [h1, h2] = H.slice(-2);
+    const mids = between(h1, h2, "L");
+    if (mids.length) {
+      const neck = Math.min(...mids.map((s) => s.price));
+      const top = (h1.price + h2.price) / 2;
+      const hi = Math.max(h1.price, h2.price);
+      if (Math.abs(h1.price - h2.price) <= eqTol && top - neck >= 1.5 * A && h2.i - h1.i >= 5 && n - 1 - h2.i <= 40 && maxHighSince(h2.i) <= hi + eqTol) {
+        out.push({
+          pattern: "Double Top", bias: "bearish",
+          status: price < neck ? "confirmed (neckline broken)" : "forming (neckline not broken yet)",
+          confidence: "medium",
+          levels: { top1: sig(h1.price), top2: sig(h2.price), neckline: sig(neck), measured_target: sig(neck - (top - neck)) },
+        });
+      }
+    }
+  }
+  // ---- Double Bottom ----
+  if (!hasTripleBottom && L.length >= 2) {
+    const [l1, l2] = L.slice(-2);
+    const mids = between(l1, l2, "H");
+    if (mids.length) {
+      const neck = Math.max(...mids.map((s) => s.price));
+      const bot = (l1.price + l2.price) / 2;
+      const lw = Math.min(l1.price, l2.price);
+      if (Math.abs(l1.price - l2.price) <= eqTol && neck - bot >= 1.5 * A && l2.i - l1.i >= 5 && n - 1 - l2.i <= 40 && minLowSince(l2.i) >= lw - eqTol) {
+        out.push({
+          pattern: "Double Bottom", bias: "bullish",
+          status: price > neck ? "confirmed (neckline broken)" : "forming (neckline not broken yet)",
+          confidence: "medium",
+          levels: { bottom1: sig(l1.price), bottom2: sig(l2.price), neckline: sig(neck), measured_target: sig(neck + (neck - bot)) },
+        });
+      }
+    }
+  }
+  // ---- Head & Shoulders ----
+  if (H.length >= 3) {
+    const [a, b, c] = H.slice(-3);
+    const m1 = between(a, b, "L"), m2 = between(b, c, "L");
+    if (m1.length && m2.length) {
+      const l1 = m1.reduce((x, y) => (y.price < x.price ? y : x));
+      const l2 = m2.reduce((x, y) => (y.price < x.price ? y : x));
+      if (
+        b.price > a.price + 0.5 * A && b.price > c.price + 0.5 * A &&
+        Math.abs(a.price - c.price) <= Math.max(1.0 * A, price * 0.004) &&
+        n - 1 - c.i <= 50 && maxHighSince(c.i) <= b.price
+      ) {
+        const neckNow = l1.price + ((l2.price - l1.price) * (n - 1 - l1.i)) / (l2.i - l1.i);
+        const height = b.price - (l1.price + l2.price) / 2;
+        out.push({
+          pattern: "Head & Shoulders", bias: "bearish",
+          status: price < neckNow ? "confirmed (neckline broken)" : "forming (neckline not broken yet)",
+          confidence: "medium",
+          levels: { left_shoulder: sig(a.price), head: sig(b.price), right_shoulder: sig(c.price), neckline_now: sig(neckNow), measured_target: sig(neckNow - height) },
+        });
+      }
+    }
+  }
+  // ---- Inverse Head & Shoulders ----
+  if (L.length >= 3) {
+    const [a, b, c] = L.slice(-3);
+    const m1 = between(a, b, "H"), m2 = between(b, c, "H");
+    if (m1.length && m2.length) {
+      const h1 = m1.reduce((x, y) => (y.price > x.price ? y : x));
+      const h2 = m2.reduce((x, y) => (y.price > x.price ? y : x));
+      if (
+        b.price < a.price - 0.5 * A && b.price < c.price - 0.5 * A &&
+        Math.abs(a.price - c.price) <= Math.max(1.0 * A, price * 0.004) &&
+        n - 1 - c.i <= 50 && minLowSince(c.i) >= b.price
+      ) {
+        const neckNow = h1.price + ((h2.price - h1.price) * (n - 1 - h1.i)) / (h2.i - h1.i);
+        const height = (h1.price + h2.price) / 2 - b.price;
+        out.push({
+          pattern: "Inverse Head & Shoulders", bias: "bullish",
+          status: price > neckNow ? "confirmed (neckline broken)" : "forming (neckline not broken yet)",
+          confidence: "medium",
+          levels: { left_shoulder: sig(a.price), head: sig(b.price), right_shoulder: sig(c.price), neckline_now: sig(neckNow), measured_target: sig(neckNow + height) },
+        });
+      }
+    }
+  }
+  // ---- Triangles / Wedges / Channels / Range (trendline fit) ----
+  const winStart = Math.max(0, n - 120);
+  const hs = H.filter((s) => s.i >= winStart).slice(-4);
+  const ls = L.filter((s) => s.i >= winStart).slice(-4);
+  if (hs.length >= 2 && ls.length >= 2 && Math.max(lastOf(hs).i, lastOf(ls).i) >= n - 1 - 30) {
+    const fitU = linFit(hs.map((s) => ({ x: s.i, y: s.price })));
+    const fitL = linFit(ls.map((s) => ({ x: s.i, y: s.price })));
+    const resid = (fit, pts) => Math.max(...pts.map((p) => Math.abs(p.price - (fit.slope * p.i + fit.intercept))));
+    const xs = Math.min(hs[0].i, ls[0].i), xe = n - 1, span = xe - xs;
+    if (resid(fitU, hs) <= 0.8 * A && resid(fitL, ls) <= 0.8 * A && span >= 15) {
+      const U = (x) => fitU.slope * x + fitU.intercept;
+      const Lw = (x) => fitL.slope * x + fitL.intercept;
+      const gap0 = U(xs) - Lw(xs), gapE = U(xe) - Lw(xe);
+      if (gap0 > 0 && gapE > 0) {
+        const uN = (fitU.slope * span) / A, lN = (fitL.slope * span) / A;
+        const dir = (v) => (v >= 1.5 ? "up" : v <= -1.5 ? "down" : "flat");
+        const ud = dir(uN), ld = dir(lN);
+        const ratio = gapE / gap0;
+        const converging = ratio < 0.7;
+        const parallel = ratio >= 0.8 && ratio <= 1.25;
+        let name = null, bias = "neutral";
+        if (converging) {
+          if (ud === "flat" && ld === "up") { name = "Ascending Triangle"; bias = "bullish"; }
+          else if (ud === "down" && ld === "flat") { name = "Descending Triangle"; bias = "bearish"; }
+          else if (ud === "down" && ld === "up") { name = "Symmetrical Triangle"; bias = "neutral"; }
+          else if (ud === "up" && ld === "up") { name = "Rising Wedge"; bias = "bearish"; }
+          else if (ud === "down" && ld === "down") { name = "Falling Wedge"; bias = "bullish"; }
+        } else if (parallel) {
+          if (ud === "flat" && ld === "flat") name = "Rectangle / Range";
+          else if (ud === "up" && ld === "up") { name = "Ascending Channel"; bias = "bullish"; }
+          else if (ud === "down" && ld === "down") { name = "Descending Channel"; bias = "bearish"; }
+        } else if (ratio > 1.4 && ud === "up" && ld === "down") {
+          name = "Broadening Formation (expanding range)"; bias = "neutral";
+        }
+        if (name) {
+          const upperNow = U(xe), lowerNow = Lw(xe);
+          out.push({
+            pattern: name, bias,
+            status: price > upperNow + 0.2 * A ? "breakout above upper line" : price < lowerNow - 0.2 * A ? "breakdown below lower line" : "inside pattern",
+            confidence: hs.length >= 3 && ls.length >= 3 ? "medium" : "low",
+            levels: { upper_line_now: sig(upperNow), lower_line_now: sig(lowerNow), pattern_width_atr: sig((upperNow - lowerNow) / A, 3) },
+            touches: { upper: hs.length, lower: ls.length },
+            span_candles: span,
+          });
+        }
+      }
+    }
+  }
+  // ---- Bull / Bear Flag & Pennant (impulse pole + tight counter-drift consolidation) ----
+  for (let fl = 6; fl <= 30; fl++) {
+    const e = n - 1 - fl;
+    if (e < 20) break;
+    let pole = 0;
+    for (let len = 3; len <= 15; len++) {
+      const st = e - len;
+      if (st < 0) break;
+      const mv = cs[e].c - cs[st].c;
+      if (Math.abs(mv) > Math.abs(pole)) pole = mv;
+    }
+    if (Math.abs(pole) < 4 * A) continue;
+    const bull = pole > 0;
+    const height = Math.abs(pole);
+    const win = cs.slice(n - fl);
+    const fh = Math.max(...win.map((c) => c.h)), flw = Math.min(...win.map((c) => c.l));
+    const fhPrev = Math.max(...win.slice(0, -1).map((c) => c.h)), flPrev = Math.min(...win.slice(0, -1).map((c) => c.l));
+    const poleTop = Math.max(...cs.slice(e - 2, e + 1).map((c) => c.h));
+    const poleBot = Math.min(...cs.slice(e - 2, e + 1).map((c) => c.l));
+    const retr = bull ? (cs[e].c - flw) / height : (fh - cs[e].c) / height;
+    const drift = linFit(win.map((c, x) => ({ x, y: c.c }))).slope * (fl - 1);
+    const ok =
+      fh - flw <= 0.6 * height && retr <= 0.5 &&
+      (bull ? drift <= 0.5 * A && fh <= poleTop + 0.6 * A : drift >= -0.5 * A && flw >= poleBot - 0.6 * A);
+    if (!ok) continue;
+    const broke = bull ? price > fhPrev + 0.2 * A : price < flPrev - 0.2 * A;
+    out.push({
+      pattern: bull ? "Bull Flag / Pennant" : "Bear Flag / Pennant",
+      bias: bull ? "bullish" : "bearish",
+      status: broke ? (bull ? "breakout above flag" : "breakdown below flag") : "forming (consolidating)",
+      confidence: retr <= 0.38 ? "medium" : "low",
+      levels: { pole_height: sig(height), flag_high: sig(fh), flag_low: sig(flw), retracement_pct: sig(retr * 100, 3), measured_target: sig(bull ? fh + height : flw - height) },
+      flag_candles: fl,
+    });
+    break;
+  }
+  return out;
+}
+
+// ---------- extra indicators ----------
+function supertrend(cs, period = 10, mult = 3) {
+  const n = cs.length;
+  const a = atr(cs, period);
+  const line = new Array(n).fill(null), dir = new Array(n).fill(null);
+  const fu = new Array(n).fill(null), fl = new Array(n).fill(null);
+  for (let i = period; i < n; i++) {
+    const hl2 = (cs[i].h + cs[i].l) / 2;
+    const bu = hl2 + mult * a[i], bl = hl2 - mult * a[i];
+    if (i === period) {
+      fu[i] = bu; fl[i] = bl; dir[i] = cs[i].c >= hl2 ? 1 : -1;
+    } else {
+      fu[i] = bu < fu[i - 1] || cs[i - 1].c > fu[i - 1] ? bu : fu[i - 1];
+      fl[i] = bl > fl[i - 1] || cs[i - 1].c < fl[i - 1] ? bl : fl[i - 1];
+      if (dir[i - 1] === 1) dir[i] = cs[i].c < fl[i] ? -1 : 1;
+      else dir[i] = cs[i].c > fu[i] ? 1 : -1;
+    }
+    line[i] = dir[i] === 1 ? fl[i] : fu[i];
+  }
+  return { line, dir };
+}
+
+function stochRsi(rsiArr, period = 14, kSmooth = 3, dSmooth = 3) {
+  const n = rsiArr.length;
+  const raw = new Array(n).fill(null);
+  for (let i = period - 1; i < n; i++) {
+    const w = rsiArr.slice(i - period + 1, i + 1);
+    if (w.some((v) => v === null)) continue;
+    const mn = Math.min(...w), mx = Math.max(...w);
+    raw[i] = mx === mn ? 50 : ((rsiArr[i] - mn) / (mx - mn)) * 100;
+  }
+  const smaN = (arr, p) =>
+    arr.map((_, i) => {
+      if (i < p - 1) return null;
+      const w = arr.slice(i - p + 1, i + 1);
+      return w.some((v) => v === null) ? null : w.reduce((x, y) => x + y, 0) / p;
+    });
+  const k = smaN(raw, kSmooth);
+  return { k, d: smaN(k, dSmooth) };
+}
+
+// session VWAP anchored to 00:00 UTC of the last candle's day (intraday timeframes only)
+function sessionVwap(cs, intervalMs) {
+  if (intervalMs >= 86400e3) return null;
+  const dayStart = Math.floor(lastOf(cs).t / 86400e3) * 86400e3;
+  let pv = 0, v = 0, cnt = 0;
+  for (const c of cs) {
+    if (c.t >= dayStart) { pv += ((c.h + c.l + c.c) / 3) * c.v; v += c.v; cnt++; }
+  }
+  return cnt < 3 || !v ? null : { value: pv / v, candles_in_session: cnt };
+}
+
+function volumeProfile(cs, bins = 40) {
+  const hi = Math.max(...cs.map((c) => c.h)), lo = Math.min(...cs.map((c) => c.l));
+  if (hi <= lo) return null;
+  const step = (hi - lo) / bins;
+  const vol = new Array(bins).fill(0);
+  for (const c of cs) {
+    const b0 = Math.min(bins - 1, Math.floor((c.l - lo) / step));
+    const b1 = Math.min(bins - 1, Math.floor((c.h - lo) / step));
+    const share = c.v / (b1 - b0 + 1);
+    for (let b = b0; b <= b1; b++) vol[b] += share;
+  }
+  const total = vol.reduce((x, y) => x + y, 0);
+  const poc = vol.indexOf(Math.max(...vol));
+  let l = poc, h = poc, acc = vol[poc];
+  while (acc < 0.7 * total && (l > 0 || h < bins - 1)) {
+    const down = l > 0 ? vol[l - 1] : -1, up = h < bins - 1 ? vol[h + 1] : -1;
+    if (up >= down) { h++; acc += vol[h]; } else { l--; acc += vol[l]; }
+  }
+  return { poc: lo + (poc + 0.5) * step, vah: lo + (h + 1) * step, val: lo + l * step };
+}
+
+// ---------- trendlines (best line through swing lows / swing highs that price respected) ----------
+function findTrendline(cs, alt, type, A, price) {
+  const n = cs.length;
+  const pts = alt.filter((s) => s.type === type && s.i >= n - 200).slice(-8);
+  const tol = 0.35 * A;
+  let best = null;
+  for (let a = 0; a < pts.length; a++) {
+    for (let b = a + 1; b < pts.length; b++) {
+      const p1 = pts[a], p2 = pts[b];
+      if (p2.i - p1.i < 5) continue;
+      const slope = (p2.price - p1.price) / (p2.i - p1.i);
+      const val = (x) => p1.price + slope * (x - p1.i);
+      let viol = 0;
+      for (let k = p1.i; k < n; k++) {
+        const v = val(k);
+        if (type === "L" ? cs[k].c < v - tol : cs[k].c > v + tol) viol++;
+      }
+      if (viol > 1) continue;
+      const touching = pts.filter((s) => s.i >= p1.i && Math.abs(s.price - val(s.i)) <= tol);
+      if (touching.length < 2) continue;
+      const lastTouch = Math.max(...touching.map((s) => s.i));
+      const score = touching.length * 10 + (lastTouch / n) * 5 + ((lastTouch - p1.i) / n) * 3;
+      if (!best || score > best.score) best = { score, p1, slope, val, touching, lastTouch, viol };
+    }
+  }
+  if (!best) return null;
+  const lineNow = best.val(n - 1);
+  const span50 = (best.slope * 50) / A;
+  const lastClose = cs[n - 1].c;
+  const broken = type === "L" ? lastClose < lineNow - 0.2 * A : lastClose > lineNow + 0.2 * A;
+  const recent = cs.slice(-3);
+  const wickThrough = !broken && (type === "L" ? Math.min(...recent.map((c) => c.l)) < lineNow : Math.max(...recent.map((c) => c.h)) > lineNow);
+  return {
+    type: type === "L" ? "support line (through swing lows)" : "resistance line (through swing highs)",
+    direction: span50 >= 1.5 ? "ascending" : span50 <= -1.5 ? "descending" : "flat",
+    touches: best.touching.length,
+    start: { time: fmt(cs[best.p1.i].t), price: sig(best.p1.price) },
+    last_touch: { time: fmt(cs[best.lastTouch].t), candles_ago: n - 1 - best.lastTouch },
+    line_now: sig(lineNow),
+    projected_next_candle: sig(best.val(n)),
+    slope_pct_per_candle: sig((best.slope / price) * 100, 3),
+    price_minus_line_pct: sig(((price - lineNow) / price) * 100, 3),
+    price_minus_line_atr: sig((price - lineNow) / A, 3),
+    status: broken ? (type === "L" ? "BROKEN (closed below line)" : "BROKEN (closed above line)") : wickThrough ? "tested - wick through, close held" : "intact",
+    closes_beyond_line: best.viol,
+  };
+}
+
+// ---------- liquidity: untaken swing highs/lows, equal highs/lows, recent sweeps ----------
+function liquidityAnalysis(cs, minorRaw, A, price) {
+  const n = cs.length;
+  const eqTol = 0.25 * A;
+  const maxAfter = (i) => (i + 1 < n ? Math.max(...cs.slice(i + 1).map((c) => c.h)) : -Infinity);
+  const minAfter = (i) => (i + 1 < n ? Math.min(...cs.slice(i + 1).map((c) => c.l)) : Infinity);
+  const highs = minorRaw.filter((s) => s.type === "H");
+  const lows = minorRaw.filter((s) => s.type === "L");
+  const untakenH = highs.filter((s) => maxAfter(s.i) <= s.price && s.price > price);
+  const untakenL = lows.filter((s) => minAfter(s.i) >= s.price && s.price < price);
+  const cluster = (arr) => {
+    const sorted = [...arr].sort((a, b) => a.price - b.price);
+    const out = [];
+    for (const s of sorted) {
+      const c = lastOf(out);
+      if (c && Math.abs(s.price - c.sum / c.n) <= eqTol) { c.sum += s.price; c.n++; c.lastI = Math.max(c.lastI, s.i); }
+      else out.push({ sum: s.price, n: 1, lastI: s.i });
+    }
+    return out.map((c) => ({ level: c.sum / c.n, touches: c.n, ago: n - 1 - c.lastI }));
+  };
+  const shape = (l, side) => ({
+    level: sig(l.level),
+    kind: l.touches >= 2 ? `equal ${side === "buy" ? "highs" : "lows"} x${l.touches}` : `single swing ${side === "buy" ? "high" : "low"}`,
+    distance_pct: sig((Math.abs(l.level - price) / price) * 100, 3),
+    distance_atr: sig(Math.abs(l.level - price) / A, 3),
+    age_candles: l.ago,
+  });
+  const nearest = (arr) => arr.sort((a, b) => Math.abs(a.level - price) - Math.abs(b.level - price)).slice(0, 4);
+
+  const sweeps = [];
+  for (let k = Math.max(4, n - 10); k < n; k++) {
+    let bestH = null, bestL = null;
+    for (const s of highs) {
+      if (s.i > k - 3) continue;
+      if (Math.max(...cs.slice(s.i + 1, k).map((c) => c.h)) > s.price) continue;
+      if (cs[k].h > s.price && cs[k].c < s.price && (!bestH || s.price > bestH.price)) bestH = s;
+    }
+    for (const s of lows) {
+      if (s.i > k - 3) continue;
+      if (Math.min(...cs.slice(s.i + 1, k).map((c) => c.l)) < s.price) continue;
+      if (cs[k].l < s.price && cs[k].c > s.price && (!bestL || s.price < bestL.price)) bestL = s;
+    }
+    if (bestH) {
+      sweeps.push({
+        candles_ago: n - 1 - k, time: fmt(cs[k].t), type: "buy-side liquidity sweep (bearish rejection)", level: sig(bestH.price),
+        wick_beyond_atr: sig((cs[k].h - bestH.price) / A, 3), close: sig(cs[k].c),
+        equal_highs_level: highs.some((s) => s !== bestH && s.i <= k - 3 && Math.abs(s.price - bestH.price) <= eqTol),
+      });
+    }
+    if (bestL) {
+      sweeps.push({
+        candles_ago: n - 1 - k, time: fmt(cs[k].t), type: "sell-side liquidity sweep (bullish rejection)", level: sig(bestL.price),
+        wick_beyond_atr: sig((bestL.price - cs[k].l) / A, 3), close: sig(cs[k].c),
+        equal_lows_level: lows.some((s) => s !== bestL && s.i <= k - 3 && Math.abs(s.price - bestL.price) <= eqTol),
+      });
+    }
+  }
+  return {
+    buy_side_pools_above: nearest(cluster(untakenH)).map((l) => shape(l, "buy")),
+    sell_side_pools_below: nearest(cluster(untakenL)).map((l) => shape(l, "sell")),
+    recent_sweeps_last10: sweeps.sort((a, b) => a.candles_ago - b.candles_ago),
+  };
+}
+
+// ---------- market structure: BOS / CHoCH (close-based, swings confirmed with k candles delay, no look-ahead) ----------
+function marketStructure(cs, majorAlt, k = 5) {
+  const n = cs.length;
+  const conf = majorAlt.map((s) => ({ ...s, c: s.i + k })).sort((a, b) => a.c - b.c);
+  let ptr = 0, lastH = null, lastL = null, trend = null;
+  const events = [];
+  for (let i = 0; i < n; i++) {
+    while (ptr < conf.length && conf[ptr].c <= i) {
+      const s = conf[ptr++];
+      if (s.type === "H") lastH = { ...s, broken: false };
+      else lastL = { ...s, broken: false };
+    }
+    const c = cs[i].c;
+    if (lastH && !lastH.broken && c > lastH.price) {
+      events.push({ type: trend === "down" ? "CHoCH" : "BOS", direction: "bullish", level: lastH.price, i });
+      trend = "up"; lastH.broken = true;
+    } else if (lastL && !lastL.broken && c < lastL.price) {
+      events.push({ type: trend === "up" ? "CHoCH" : "BOS", direction: "bearish", level: lastL.price, i });
+      trend = "down"; lastL.broken = true;
+    }
+  }
+  const label = (dir) => {
+    if (trend === null) return "BOS";
+    return (trend === "up" && dir === "bullish") || (trend === "down" && dir === "bearish") ? "BOS (continuation)" : "CHoCH (reversal)";
+  };
+  return {
+    current_trend: trend === "up" ? "bullish (last break was up)" : trend === "down" ? "bearish (last break was down)" : "undefined",
+    next_if_close_above: lastH && !lastH.broken ? { level: sig(lastH.price), would_be: `${label("bullish")} bullish` } : null,
+    next_if_close_below: lastL && !lastL.broken ? { level: sig(lastL.price), would_be: `${label("bearish")} bearish` } : null,
+    recent_events: events.slice(-5).reverse().map((e) => ({ type: e.type, direction: e.direction, broken_level: sig(e.level), time: fmt(cs[e.i].t), candles_ago: n - 1 - e.i })),
+  };
+}
+
+// ---------- fair value gaps (3-candle imbalances that are not fully filled) ----------
+function findFvg(cs, A, price) {
+  const n = cs.length;
+  const gaps = [];
+  for (let k = Math.max(2, n - 100); k < n; k++) {
+    const a = cs[k - 2], c = cs[k];
+    const after = cs.slice(k + 1);
+    if (c.l > a.h && c.l - a.h >= 0.3 * A) {
+      const minLow = after.length ? Math.min(...after.map((x) => x.l)) : Infinity;
+      if (minLow > a.h) gaps.push({ type: "bullish FVG", bottom: a.h, top: c.l, ago: n - 1 - k, status: minLow < c.l ? "partially filled" : "unfilled" });
+    }
+    if (c.h < a.l && a.l - c.h >= 0.3 * A) {
+      const maxHigh = after.length ? Math.max(...after.map((x) => x.h)) : -Infinity;
+      if (maxHigh < a.l) gaps.push({ type: "bearish FVG", bottom: c.h, top: a.l, ago: n - 1 - k, status: maxHigh > c.h ? "partially filled" : "unfilled" });
+    }
+  }
+  const dist = (g) => (price >= g.bottom && price <= g.top ? 0 : Math.min(Math.abs(price - g.bottom), Math.abs(price - g.top)));
+  return gaps
+    .sort((x, y) => dist(x) - dist(y))
+    .slice(0, 4)
+    .map((g) => ({
+      type: g.type, zone: [sig(g.bottom), sig(g.top)], size_atr: sig((g.top - g.bottom) / A, 3), status: g.status, candles_ago: g.ago,
+      relation_to_price: price >= g.bottom && price <= g.top ? "price inside gap" : g.bottom > price ? "above price" : "below price",
+    }));
+}
+
+// timeframe-agnostic analysis of an array of candles [{t,o,h,l,c,v}]
+function analyzeCandles(all, intervalMs) {
+  const now = Date.now();
+  const lastRaw = lastOf(all);
+  const forming = lastRaw.t + intervalMs > now;
+  const cs = forming ? all.slice(0, -1) : all;
+  const n = cs.length;
+  if (n < 30) throw new Error(`Not enough closed candles (${n}). Need at least 30 - increase 'candles' or pick a smaller timeframe.`);
+
+  const price = lastRaw.c;
+  const i = n - 1;
+  const closes = cs.map((c) => c.c);
+  const vols = cs.map((c) => c.v);
+
+  const atrArr = atr(cs, 14);
+  const A = atrArr[i];
+  const e20 = ema(closes, 20), e50 = ema(closes, 50), e200 = ema(closes, 200);
+  const rsiArr = rsi(closes, 14);
+  const mc = macd(closes);
+  const ad = adx(cs, 14);
+  const bb = bollinger(closes, 20, 2);
+
+  // ---------- volatility ----------
+  const atrPctSeries = atrArr.map((a, k) => (a !== null ? (a / closes[k]) * 100 : null));
+  const logRet = [];
+  for (let k = Math.max(1, n - 50); k < n; k++) logRet.push(Math.log(closes[k] / closes[k - 1]));
+  const sdRet = stdev(logRet);
+  const atrPct = (A / price) * 100;
+  const atrPctile = pctRank(atrPctSeries, atrPctSeries[i], 100);
+  const bwPctile = pctRank(bb.bw, bb.bw[i], 100);
+  const volatility = {
+    atr14: sig(A),
+    atr_pct: sig(atrPct, 3),
+    atr_percentile_last100: atrPctile,
+    regime: atrPctile === null ? null : atrPctile >= 80 ? "high" : atrPctile <= 20 ? "low" : "normal",
+    stdev_log_returns_pct_last50: sig(sdRet !== null ? sdRet * 100 : null, 3),
+    avg_candle_range_pct_last20: sig(mean(cs.slice(-20).map((c) => ((c.h - c.l) / c.c) * 100)), 3),
+    bollinger_bandwidth_pct: sig(bb.bw[i], 3),
+    bollinger_bandwidth_percentile_last100: bwPctile,
+    squeeze: bwPctile !== null && bwPctile <= 15,
+    last_closed_candle_range_in_atr: sig((cs[i].h - cs[i].l) / A, 3),
+    atr_distances: { x1: sig(A), x1_5: sig(A * 1.5), x2: sig(A * 2) },
+  };
+
+  // ---------- volume ----------
+  const avgVol20 = mean(vols.slice(-21, -1));
+  const spikes = [];
+  for (let k = Math.max(20, n - 50); k < n; k++) {
+    const av = mean(vols.slice(k - 20, k));
+    if (av && vols[k] >= 2.5 * av) spikes.push({ time: fmt(cs[k].t), close: sig(cs[k].c), direction: cs[k].c >= cs[k].o ? "up" : "down", rel_volume: sig(vols[k] / av, 3) });
+  }
+  const volume = {
+    avg_volume_20: sig(avgVol20, 4),
+    rel_volume_last: sig(avgVol20 ? vols[i] / avgVol20 : null, 3),
+    avg5_vs_avg20: sig(avgVol20 ? mean(vols.slice(-5)) / avgVol20 : null, 3),
+    recent_spikes_last50: spikes.slice(-3),
+  };
+
+  // ---------- swings / structure ----------
+  const minor = findSwings(cs, 3);
+  const major = findSwings(cs, 5);
+  const Hm = major.alt.filter((s) => s.type === "H");
+  const Lm = major.alt.filter((s) => s.type === "L");
+  let structureLabel = "insufficient swings";
+  let hh = null, hl = null;
+  if (Hm.length >= 2 && Lm.length >= 2) {
+    hh = Hm[Hm.length - 1].price > Hm[Hm.length - 2].price;
+    hl = Lm[Lm.length - 1].price > Lm[Lm.length - 2].price;
+    structureLabel = hh && hl ? "uptrend (HH + HL)" : !hh && !hl ? "downtrend (LH + LL)" : hh && !hl ? "expanding (HH + LL)" : "contracting (LH + HL)";
+  }
+  const lsh = lastOf(Hm), lsl = lastOf(Lm);
+  const swings = {
+    structure: structureLabel,
+    last_swing_high: lsh ? { price: sig(lsh.price), time: fmt(cs[lsh.i].t), broken_by_price: price > lsh.price } : null,
+    last_swing_low: lsl ? { price: sig(lsl.price), time: fmt(cs[lsl.i].t), broken_by_price: price < lsl.price } : null,
+  };
+
+  // ---------- fibonacci on last leg ----------
+  let fib = null;
+  if (major.alt.length >= 2) {
+    const a = major.alt[major.alt.length - 2], b = major.alt[major.alt.length - 1];
+    const hi = Math.max(a.price, b.price), lw = Math.min(a.price, b.price);
+    const upLeg = b.type === "H";
+    const lv = {};
+    for (const r of [0.236, 0.382, 0.5, 0.618, 0.786]) lv[r] = sig(upLeg ? hi - r * (hi - lw) : lw + r * (hi - lw));
+    fib = {
+      last_leg: upLeg ? "up-leg (retracement levels are pullback supports)" : "down-leg (retracement levels are bounce resistances)",
+      from: sig(a.price), to: sig(b.price), levels: lv,
+      current_retracement_pct: sig(upLeg ? ((hi - price) / (hi - lw)) * 100 : ((price - lw) / (hi - lw)) * 100, 3),
+    };
+  }
+
+  // ---------- RSI divergence ----------
+  const divergence = [];
+  if (Lm.length >= 2) {
+    const [a, b] = Lm.slice(-2);
+    if (rsiArr[a.i] !== null && rsiArr[b.i] !== null && b.price < a.price && rsiArr[b.i] > rsiArr[a.i] + 2 && n - 1 - b.i <= 40)
+      divergence.push({ type: "bullish regular divergence", note: "price lower low, RSI higher low", price_lows: [sig(a.price), sig(b.price)], rsi: [sig(rsiArr[a.i], 3), sig(rsiArr[b.i], 3)] });
+  }
+  if (Hm.length >= 2) {
+    const [a, b] = Hm.slice(-2);
+    if (rsiArr[a.i] !== null && rsiArr[b.i] !== null && b.price > a.price && rsiArr[b.i] < rsiArr[a.i] - 2 && n - 1 - b.i <= 40)
+      divergence.push({ type: "bearish regular divergence", note: "price higher high, RSI lower high", price_highs: [sig(a.price), sig(b.price)], rsi: [sig(rsiArr[a.i], 3), sig(rsiArr[b.i], 3)] });
+  }
+
+  // ---------- indicators ----------
+  const macdCross = [];
+  for (let k = Math.max(1, n - 3); k < n; k++) {
+    if (mc.hist[k] !== null && mc.hist[k - 1] !== null) {
+      if (mc.hist[k - 1] <= 0 && mc.hist[k] > 0) macdCross.push({ type: "bullish", candles_ago: n - 1 - k });
+      if (mc.hist[k - 1] >= 0 && mc.hist[k] < 0) macdCross.push({ type: "bearish", candles_ago: n - 1 - k });
+    }
+  }
+  const adxV = ad.adx[i];
+  let emaAlign = "n/a";
+  if (e50[i] !== null) {
+    if (e200[i] !== null) emaAlign = e20[i] > e50[i] && e50[i] > e200[i] ? "bullish (20>50>200)" : e20[i] < e50[i] && e50[i] < e200[i] ? "bearish (20<50<200)" : "mixed";
+    else emaAlign = e20[i] > e50[i] ? "bullish (20>50, 200 not available)" : "bearish (20<50, 200 not available)";
+  }
+  const indicators = {
+    ema20: sig(e20[i]), ema50: sig(e50[i]), ema200: sig(e200[i]),
+    price_vs_ema20: price > e20[i] ? "above" : "below",
+    price_vs_ema50: e50[i] === null ? null : price > e50[i] ? "above" : "below",
+    price_vs_ema200: e200[i] === null ? null : price > e200[i] ? "above" : "below",
+    ema_alignment: emaAlign,
+    ema20_slope_atr_10: e20[i - 10] !== null ? sig((e20[i] - e20[i - 10]) / A, 3) : null,
+    rsi14: sig(rsiArr[i], 3),
+    rsi_state: rsiArr[i] >= 70 ? "overbought" : rsiArr[i] <= 30 ? "oversold" : "neutral",
+    macd: { macd: sig(mc.line[i]), signal: sig(mc.signal[i]), hist: sig(mc.hist[i]), recent_cross: macdCross },
+    adx: { value: sig(adxV, 3), plus_di: sig(ad.pdi[i], 3), minus_di: sig(ad.mdi[i], 3), strength: adxV === null ? null : adxV < 20 ? "no/weak trend" : adxV < 25 ? "developing" : adxV < 40 ? "strong trend" : "very strong trend" },
+    bollinger: { upper: sig(bb.up[i]), mid: sig(bb.mid[i]), lower: sig(bb.lo[i]), percent_b: sig((price - bb.lo[i]) / (bb.up[i] - bb.lo[i]), 3) },
+  };
+
+  // ---------- sideways detector ----------
+  const W = Math.min(40, n - 1);
+  const winC = cs.slice(n - W);
+  const rangeHi = Math.max(...winC.map((c) => c.h)), rangeLo = Math.min(...winC.map((c) => c.l));
+  const rangeW = rangeHi - rangeLo;
+  let path = 0;
+  for (let k = n - W; k < n; k++) path += Math.abs(closes[k] - closes[k - 1]);
+  const er = path ? Math.abs(closes[i] - closes[i - W]) / path : 0;
+  const fitW = linFit(closes.slice(n - W).map((y, x) => ({ x, y })));
+  const driftRatio = rangeW ? (Math.abs(fitW.slope) * (W - 1)) / rangeW : 0;
+  let crosses = 0;
+  for (let k = n - W + 1; k < n; k++) {
+    if (e20[k] !== null && e20[k - 1] !== null && Math.sign(closes[k] - e20[k]) !== Math.sign(closes[k - 1] - e20[k - 1])) crosses++;
+  }
+  // transitions between top-25% and bottom-25% zones of the range (a range swings both ways, a trend goes one way)
+  let transitions = 0, zone = null;
+  for (let k = n - W; k < n; k++) {
+    const z = closes[k] >= rangeLo + 0.75 * rangeW ? "top" : closes[k] <= rangeLo + 0.25 * rangeW ? "bottom" : null;
+    if (z) { if (zone && z !== zone) transitions++; zone = z; }
+  }
+  // is the recent action contained inside the earlier range (no breakout in progress)?
+  const older = cs.slice(n - W, n - 10), recent = cs.slice(n - 10);
+  const contained =
+    Math.max(...recent.map((c) => c.h)) <= Math.max(...older.map((c) => c.h)) + 0.5 * A &&
+    Math.min(...recent.map((c) => c.l)) >= Math.min(...older.map((c) => c.l)) - 0.5 * A;
+  const rangeAtr = rangeW / A;
+  const checks = [
+    { check: "ADX below 20 (no trend strength)", value: sig(adxV, 3), passed: adxV !== null ? adxV < 20 : null },
+    { check: `Efficiency ratio below 0.30 over ${W} candles (price going nowhere)`, value: sig(er, 3), passed: er < 0.3 },
+    { check: "Regression drift below 35% of range height (no net direction)", value: sig(driftRatio, 3), passed: driftRatio < 0.35 },
+    { check: `Price crossed EMA20 at least 3 times in ${W} candles`, value: crosses, passed: crosses >= 3 },
+    { check: "Price swung between range top and bottom at least twice", value: transitions, passed: transitions >= 2 },
+    { check: "Last 10 candles stay inside the earlier range (no breakout in progress)", value: contained, passed: contained },
+  ];
+  const valid = checks.filter((c) => c.passed !== null);
+  const score = valid.filter((c) => c.passed).length;
+  const ratio = valid.length ? score / valid.length : 0;
+
+  let bs = 0;
+  bs += price > e20[i] ? 1 : -1;
+  if (e50[i] !== null) bs += e20[i] > e50[i] ? 1 : -1;
+  if (mc.hist[i] !== null) bs += mc.hist[i] > 0 ? 1 : -1;
+  if (ad.pdi[i] !== null) bs += ad.pdi[i] > ad.mdi[i] ? 1 : -1;
+  bs += rsiArr[i] > 50 ? 1 : -1;
+  if (hh !== null && hl !== null) { if (hh && hl) bs += 1; else if (!hh && !hl) bs -= 1; }
+  const bias = bs >= 3 ? "bullish" : bs <= -3 ? "bearish" : "neutral";
+
+  const verdict = ratio >= 0.8 ? "SIDEWAYS (strong)" : ratio >= 0.6 ? "SIDEWAYS (likely)" : ratio >= 0.4 ? "TRANSITION / mixed" : `TRENDING (${bias})`;
+  const sideways = {
+    verdict,
+    score: `${score}/${valid.length}`,
+    checks,
+    range: {
+      window_candles: W, high: sig(rangeHi), low: sig(rangeLo), mid: sig((rangeHi + rangeLo) / 2),
+      width_pct: sig(((rangeHi - rangeLo) / price) * 100, 3), width_atr: sig(rangeAtr, 3),
+      price_position_in_range_pct: sig(((price - rangeLo) / (rangeHi - rangeLo)) * 100, 3),
+    },
+  };
+
+  // ---------- S/R, patterns ----------
+  const support_resistance = supportResistance(cs, minor.raw, A, price);
+  const candlestick_patterns = detectCandlePatterns(cs, atrArr, 5);
+  const chart_patterns = detectChartPatterns(cs, major.alt, A);
+
+  // ---------- trendlines, liquidity, structure (BOS/CHoCH), FVG ----------
+  const trendlines = {
+    support: findTrendline(cs, major.alt, "L", A, price),
+    resistance: findTrendline(cs, major.alt, "H", A, price),
+  };
+  const liquidity = liquidityAnalysis(cs, minor.raw, A, price);
+  const market_structure = marketStructure(cs, major.alt, 5);
+  const fair_value_gaps = findFvg(cs, A, price);
+
+  // ---------- extra indicators: Supertrend, StochRSI, VWAP, volume profile ----------
+  const stl = supertrend(cs, 10, 3);
+  let flipAgo = 0;
+  while (i - flipAgo - 1 >= 0 && stl.dir[i - flipAgo - 1] === stl.dir[i]) flipAgo++;
+  const srs = stochRsi(rsiArr, 14, 3, 3);
+  const vw = sessionVwap(cs, intervalMs);
+  const vp = volumeProfile(cs, 40);
+  const extra_indicators = {
+    supertrend_10_3: stl.dir[i] === null ? null : {
+      direction: stl.dir[i] === 1 ? "up (bullish)" : "down (bearish)", line: sig(stl.line[i]),
+      distance_atr: sig(Math.abs(price - stl.line[i]) / A, 3), candles_since_flip: flipAgo < i - 10 ? `${flipAgo}+` : flipAgo,
+    },
+    stoch_rsi: srs.k[i] === null ? null : {
+      k: sig(srs.k[i], 3), d: sig(srs.d[i], 3),
+      state: srs.k[i] >= 80 ? "overbought" : srs.k[i] <= 20 ? "oversold" : "neutral",
+      cross: srs.d[i] === null || srs.d[i - 1] === null || srs.k[i - 1] === null ? null : srs.k[i - 1] <= srs.d[i - 1] && srs.k[i] > srs.d[i] ? "bullish K crossed above D" : srs.k[i - 1] >= srs.d[i - 1] && srs.k[i] < srs.d[i] ? "bearish K crossed below D" : "none",
+    },
+    session_vwap: vw ? { value: sig(vw.value), price_vs_vwap: price > vw.value ? "above" : "below", distance_atr: sig((price - vw.value) / A, 3), candles_in_session: vw.candles_in_session } : null,
+    volume_profile: vp ? {
+      poc: sig(vp.poc), value_area_high: sig(vp.vah), value_area_low: sig(vp.val),
+      price_location: price > vp.vah ? "above value area" : price < vp.val ? "below value area" : "inside value area",
+      covers_candles: n,
+    } : null,
+  };
+
+  const candlesAgo = (t) => Math.round((now - t) / intervalMs);
+  return {
+    meta: {
+      candles_total: all.length,
+      candles_analyzed_closed: n,
+      first_candle: fmt(cs[0].t),
+      last_closed_candle: fmt(cs[i].t),
+      last_closed_ohlc: { o: sig(cs[i].o), h: sig(cs[i].h), l: sig(cs[i].l), c: sig(cs[i].c), v: sig(cs[i].v, 4) },
+      timezone: "UTC (IST = UTC+5:30)",
+      current_price: sig(price),
+      forming_candle: forming
+        ? {
+            open_time: fmt(lastRaw.t), open: sig(lastRaw.o), high: sig(lastRaw.h), low: sig(lastRaw.l), now: sig(lastRaw.c),
+            volume_so_far: sig(lastRaw.v, 4),
+            elapsed_pct: Math.min(100, Math.round(((now - lastRaw.t) / intervalMs) * 100)),
+            note: "excluded from indicators/patterns (still open)",
+          }
+        : null,
+      data_age_candles: forming ? 0 : candlesAgo(lastRaw.t) - 1,
+    },
+    trend: { bias, bias_score: `${bs} (range -6..+6)`, structure: swings.structure, ema_alignment: emaAlign },
+    sideways,
+    volatility,
+    volume,
+    indicators,
+    support_resistance,
+    swings,
+    fibonacci: fib,
+    divergence,
+    candlestick_patterns,
+    chart_patterns,
+    trendlines,
+    liquidity,
+    market_structure,
+    fair_value_gaps,
+    extra_indicators,
+  };
+}
+
+function briefOf(a) {
+  return {
+    verdict: a.sideways.verdict,
+    bias: a.trend.bias,
+    structure: a.trend.structure,
+    adx: a.indicators.adx.value,
+    rsi14: a.indicators.rsi14,
+    atr_pct: a.volatility.atr_pct,
+    volatility_regime: a.volatility.regime,
+    rel_volume_last: a.volume.rel_volume_last,
+    nearest_support: a.support_resistance.supports[0]?.level ?? null,
+    nearest_resistance: a.support_resistance.resistances[0]?.level ?? null,
+    candle_patterns_last2: a.candlestick_patterns.filter((p) => p.candles_ago <= 1).map((p) => `${p.pattern} (${p.bias})`),
+    chart_patterns: a.chart_patterns.map((p) => `${p.pattern} [${p.status}]`),
+    last_structure_event: a.market_structure.recent_events[0] ? `${a.market_structure.recent_events[0].type} ${a.market_structure.recent_events[0].direction} (${a.market_structure.recent_events[0].candles_ago} candles ago)` : null,
+    supertrend: a.extra_indicators.supertrend_10_3?.direction ?? null,
+    trendline_status: { support: a.trendlines.support?.status ?? null, resistance: a.trendlines.resistance?.status ?? null },
+    recent_liquidity_sweep: a.liquidity.recent_sweeps_last10[0]?.type ?? null,
+  };
+}
+
+// ---------- PRECAUTIONS (hard filters + position sizing) ----------
+const nthSundayUtc = (y, m, n) => {
+  const first = (7 - new Date(Date.UTC(y, m, 1)).getUTCDay()) % 7;
+  return 1 + first + (n - 1) * 7;
+};
+function usCashOpenUtcMin(d) {
+  const y = d.getUTCFullYear();
+  const dstStart = Date.UTC(y, 2, nthSundayUtc(y, 2, 2), 7); // 2nd Sunday of March
+  const dstEnd = Date.UTC(y, 10, nthSundayUtc(y, 10, 1), 6); // 1st Sunday of November
+  const dst = d.getTime() >= dstStart && d.getTime() < dstEnd;
+  return dst ? 13 * 60 + 30 : 14 * 60 + 30; // 09:30 New York in UTC
+}
+function inUsOpenWindow(d, guardMin) {
+  const dow = d.getUTCDay();
+  if (dow === 0 || dow === 6) return false;
+  const m = d.getUTCHours() * 60 + d.getUTCMinutes();
+  const open = usCashOpenUtcMin(d);
+  return m >= open - guardMin && m <= open + guardMin;
+}
+const isStockPerp = (symbol, list) => {
+  const base = String(symbol || "").toUpperCase().replace(/(USDT|USDC|FDUSD|BUSD)$/, "");
+  return (list || []).includes(base);
+};
+
+// Returns a string (why the trade is blocked) or null. Mirrors the lessons from the POWER stop-out:
+// no entry without a confirming closed candle, never inside a squeeze / dead volume / spike candle, never chase.
+function precautionCheck(a, dir, cfg, f) {
+  const L = dir === "long";
+  const A = a.volatility.atr14;
+  const price = a.meta.current_price;
+  const lc = a.meta.last_closed_ohlc;
+  const relVol = a.volume.rel_volume_last;
+
+  if (cfg.symbol && isStockPerp(cfg.symbol, cfg.stockPerps) && inUsOpenWindow(new Date(), cfg.usOpenGuardMin)) {
+    return `US stock-market open window (+/-${cfg.usOpenGuardMin} min) on a stock perp - wait for the open volatility to settle`;
+  }
+  if (relVol !== null && relVol !== undefined && relVol < cfg.minRelVol) {
+    return `dead volume (${relVol}x avg, below ${cfg.minRelVol}x)`;
+  }
+  if (a.volatility.squeeze && !(relVol !== null && relVol >= 1.2 && (f.freshBos || f.freshChoch))) {
+    return "Bollinger squeeze - direction not decided yet; wait for a breakout candle with volume (>=1.2x)";
+  }
+  const rangeAtr = a.volatility.last_closed_candle_range_in_atr;
+  if (rangeAtr !== null && rangeAtr !== undefined && rangeAtr >= cfg.spikeAtr) {
+    return `spike candle just printed (${rangeAtr} ATR range) - wait 2-3 candles or a retest`;
+  }
+  if (lc && (L ? lc.c <= lc.o : lc.c >= lc.o)) {
+    return `no confirmation: last closed candle is not ${L ? "green" : "red"} - wait for a ${L ? "green" : "red"} close in the trade direction`;
+  }
+  if (lc && A && (L ? price - lc.c : lc.c - price) > cfg.maxChaseAtr * A) {
+    return `price already ran >${cfg.maxChaseAtr} ATR past the confirmation close - do not chase, wait for a pullback`;
+  }
+  return null;
+}
+
+// 2% risk sizing (+ half size when confidence is low) and a leverage that keeps liquidation >= 3x the stop distance away.
+function positionPlan(riskPctOfPrice, lowConfidence, cfg) {
+  const sizeFactor = lowConfidence ? 0.5 : 1;
+  const accountRisk = cfg.riskPct * sizeFactor;
+  let notional = accountRisk / riskPctOfPrice; // x account equity
+  const spot = cfg.market !== "futures";
+  let note = lowConfidence ? "LOW CONFIDENCE: half size" : "full size";
+  if (spot && notional > 1) {
+    notional = 1;
+    note += " (spot: capped at 1x account, real risk is lower than target)";
+  }
+  const out = {
+    account_risk_pct: sig(spot ? Math.min(accountRisk, notional * riskPctOfPrice) : accountRisk, 3),
+    size_factor: sizeFactor,
+    notional_x_account: sig(notional, 3),
+    note,
+  };
+  if (spot) return { ok: true, plan: { ...out, leverage: "spot (no leverage)" } };
+  const minLev = Math.max(1, Math.ceil(notional));
+  const maxSafeLev = Math.max(1, Math.floor(100 / (3 * riskPctOfPrice)));
+  const hardCap = Math.min(cfg.maxLeverage, maxSafeLev);
+  if (minLev > hardCap) return { ok: false, why: `stop too tight: needs ${minLev}x leverage, safe cap is ${hardCap}x` };
+  const suggested = Math.min(hardCap, Math.max(minLev, 2, Math.ceil(notional * 1.5)));
+  return { ok: true, plan: { ...out, suggested_leverage: suggested, margin_mode: "isolated", margin_pct_of_account: sig((notional / suggested) * 100, 3) } };
+}
+
+// ---------- trade setup rules (pure function of the analysis object) ----------
+function scoreDirection(a, dir, cfg) {
+  const L = dir === "long";
+  const sgn = L ? 1 : -1;
+  const wantBias = L ? "bullish" : "bearish";
+  const oppBias = L ? "bearish" : "bullish";
+  const price = a.meta.current_price;
+  const A = a.volatility.atr14;
+  const reasons = [], warnings = [];
+  let score = 0;
+  const add = (pts, text) => { score += pts; reasons.push(`+${pts} ${text}`); };
+  const sub = (pts, text) => { score -= pts; warnings.push(`-${pts} ${text}`); };
+  const ms = a.market_structure || {};
+  const ind = a.indicators;
+  const ex = a.extra_indicators || {};
+  const ct = String(ms.current_trend || "");
+  const msTrend = ct.startsWith("bullish") ? 1 : ct.startsWith("bearish") ? -1 : 0;
+  const ev0 = ms.recent_events && ms.recent_events[0];
+  const freshChoch = !!(ev0 && ev0.type === "CHoCH" && ev0.direction === wantBias && ev0.candles_ago <= 3);
+  const freshBos = !!(ev0 && ev0.type === "BOS" && ev0.direction === wantBias && ev0.candles_ago <= 2);
+  let trigger = false;
+
+  // --- structure ---
+  if (freshChoch) { add(3, `fresh ${wantBias} CHoCH (${ev0.candles_ago} candles ago)`); trigger = true; }
+  else if (msTrend === sgn) add(2, `market structure ${wantBias}`);
+  else if (msTrend === -sgn) sub(2, "against market structure (no CHoCH yet)");
+  if (freshBos) { add(1, `fresh ${wantBias} BOS (${ev0.candles_ago} candles ago)`); trigger = true; }
+
+  // --- trend / momentum ---
+  if (a.trend.bias === wantBias) add(1, `trend bias ${wantBias}`);
+  const e20 = ind.price_vs_ema20, e50 = ind.price_vs_ema50;
+  const emaWant = L ? "above" : "below";
+  if (e20 === emaWant && (e50 === null || e50 === emaWant)) add(1, `price ${emaWant} EMA20/50`);
+  if (String(ex.supertrend_10_3?.direction || "").startsWith(L ? "up" : "down")) add(1, "Supertrend agrees");
+  if (ind.macd.hist !== null && (L ? ind.macd.hist > 0 : ind.macd.hist < 0)) add(1, "MACD histogram agrees");
+  if (ind.adx.value !== null && ind.adx.value >= 20 && (L ? ind.adx.plus_di > ind.adx.minus_di : ind.adx.minus_di > ind.adx.plus_di)) add(1, `ADX ${ind.adx.value} with DI agreeing`);
+  if (ex.session_vwap && ex.session_vwap.price_vs_vwap === emaWant) add(1, `price ${emaWant} session VWAP`);
+
+  // --- trigger candle ---
+  const recentC = (a.candlestick_patterns || []).filter((p) => p.candles_ago <= 1);
+  const goodC = recentC.filter((p) => p.bias === wantBias);
+  const badC = recentC.filter((p) => p.bias === oppBias);
+  if (goodC.length) { add(2, `candle: ${goodC.map((p) => p.pattern).join(", ")}`); trigger = true; }
+  else if (badC.length) sub(1, `opposite candle: ${badC.map((p) => p.pattern).join(", ")}`);
+
+  // --- liquidity sweep ---
+  const sweeps = (a.liquidity && a.liquidity.recent_sweeps_last10) || [];
+  const goodSw = sweeps.find((x) => x.candles_ago <= 5 && x.type.includes(L ? "sell-side" : "buy-side"));
+  const badSw = sweeps.find((x) => x.candles_ago <= 3 && x.type.includes(L ? "buy-side" : "sell-side"));
+  if (goodSw) { add(2, `${L ? "sell-side" : "buy-side"} liquidity sweep + reclaim @${goodSw.level} (${goodSw.candles_ago} candles ago)`); trigger = true; }
+  if (badSw) sub(2, `opposite liquidity sweep @${badSw.level}`);
+
+  // --- volume ---
+  if (a.volume.rel_volume_last !== null && a.volume.rel_volume_last >= 1.2) add(1, `volume ${a.volume.rel_volume_last}x average`);
+
+  // --- chart patterns (score only, never a trigger) ---
+  const cp = a.chart_patterns || [];
+  const failed = (p) => /FAILED/i.test(p.status);
+  const isBreak = (p) => /confirmed|breakout|breakdown/i.test(p.status) && !failed(p);
+  const goodP = cp.filter((p) => p.bias === wantBias && !failed(p));
+  const strongP = goodP.find(isBreak);
+  if (strongP) add(2, `${strongP.pattern} (${strongP.status})`);
+  else if (goodP[0]) add(1, `${goodP[0].pattern} (${goodP[0].status})`);
+  const badP = cp.find((p) => p.bias === oppBias && isBreak(p));
+  if (badP) sub(2, `opposite pattern: ${badP.pattern} (${badP.status})`);
+
+  // --- levels / lines / gaps ---
+  const sr = (L ? a.support_resistance.supports : a.support_resistance.resistances) || [];
+  if (sr[0] && sr[0].distance_atr <= 1.0 && sr[0].strength !== "weak") add(1, `at ${L ? "support" : "resistance"} ${sr[0].level} (${sr[0].strength})`);
+  const tl = a.trendlines && (L ? a.trendlines.support : a.trendlines.resistance);
+  if (tl && /intact/i.test(tl.status) && Math.abs(tl.price_minus_line_atr) <= 1.0) add(1, `respecting ${tl.direction} trendline @${tl.line_now}`);
+  const fvgHit = (a.fair_value_gaps || []).find((g) => g.type.startsWith(L ? "bullish" : "bearish") && g.relation_to_price === "price inside gap");
+  if (fvgHit) add(1, `reacting inside ${fvgHit.type}`);
+
+  // --- RSI exhaustion ---
+  const rsiV = ind.rsi14;
+  if (rsiV !== null && (L ? rsiV >= 75 : rsiV <= 25)) sub(2, `RSI ${rsiV} already extreme`);
+
+  // --- regime ---
+  const sideways = String(a.sideways.verdict).startsWith("SIDEWAYS");
+  const pos = a.sideways.range.price_position_in_range_pct;
+  if (sideways) {
+    if (L ? pos <= 25 : pos >= 75) add(2, `range ${L ? "bottom" : "top"} fade (${pos}% of range)`);
+    else if (L ? pos >= 75 : pos <= 25) sub(2, `${L ? "buying range top" : "selling range bottom"} (${pos}% of range)`);
+    else if (pos > 40 && pos < 60) sub(1, "mid-range, no edge");
+  } else if (ind.ema20 && msTrend === sgn && Math.abs((price - ind.ema20) / A) <= 1.0) add(1, "pullback to EMA20 inside trend");
+
+  const base = { direction: dir, score, reasons, warnings };
+  if (!trigger) return { ...base, pass: false, rejected: "no trigger (needs fresh CHoCH/BOS, reversal candle or liquidity sweep)" };
+
+  // --- precautions: hard filters ---
+  const blockedBy = precautionCheck(a, dir, cfg, { freshBos, freshChoch });
+  if (blockedBy) return { ...base, pass: false, rejected: `PRECAUTION: ${blockedBy}` };
+
+  // --- trade plan: structure-based stop, level-based targets ---
+  const swing = L ? a.swings?.last_swing_low?.price : a.swings?.last_swing_high?.price;
+  const sweepExtreme = goodSw ? (L ? goodSw.level - (goodSw.wick_beyond_atr || 0) * A : goodSw.level + (goodSw.wick_beyond_atr || 0) * A) : null;
+  const slCand = [swing, sr[0] && sr[0].level, sweepExtreme].filter((v) => v !== null && v !== undefined && (L ? price - v : v - price) >= 0.6 * A && (L ? price - v : v - price) <= 3 * A);
+  let sl;
+  if (slCand.length) { const near = L ? Math.max(...slCand) : Math.min(...slCand); sl = L ? near - 0.25 * A : near + 0.25 * A; }
+  else sl = L ? price - 1.5 * A : price + 1.5 * A;
+  sl = L ? Math.min(sl, price - cfg.minSlAtr * A) : Math.max(sl, price + cfg.minSlAtr * A); // precaution: stop at least minSlAtr ATR away
+  const risk = Math.abs(price - sl);
+  if (risk > 3 * A) return { ...base, pass: false, rejected: "stop would be too wide (>3 ATR)" };
+
+  const oppRaw = L
+    ? [...((a.support_resistance.resistances || []).map((r) => r.level)), ...((a.liquidity?.buy_side_pools_above || []).map((x) => x.level)), a.swings?.last_swing_high?.price]
+    : [...((a.support_resistance.supports || []).map((r) => r.level)), ...((a.liquidity?.sell_side_pools_below || []).map((x) => x.level)), a.swings?.last_swing_low?.price];
+  const opp = [...new Set(oppRaw.filter((v) => v !== null && v !== undefined && (L ? v - price : price - v) > 0.3 * A))].sort((x, y) => (L ? x - y : y - x));
+  let tp1, tp2;
+  if (!opp.length) { tp1 = price + sgn * 2 * risk; tp2 = price + sgn * 3 * risk; }
+  else {
+    const d1 = Math.abs(opp[0] - price);
+    if (d1 < cfg.minRR * risk) return { ...base, pass: false, rejected: `nearest target ${opp[0]} is only ${(d1 / risk).toFixed(2)}R away (blocked)` };
+    if (d1 <= 3 * risk) {
+      tp1 = opp[0];
+      const nxt = opp.find((v) => Math.abs(v - price) > d1 + 0.3 * A);
+      tp2 = nxt !== undefined ? nxt : price + sgn * Math.max(3 * risk, d1 * 1.5);
+    } else { tp1 = price + sgn * 2 * risk; tp2 = opp[0]; }
+  }
+  const rewardPct = (Math.abs(tp1 - price) / price) * 100;
+  const riskPct = (risk / price) * 100;
+  if (rewardPct < cfg.minRewardPct) return { ...base, pass: false, rejected: `reward ${rewardPct.toFixed(2)}% too small vs fees` };
+
+  const setup = goodSw ? "Liquidity sweep reversal" : freshChoch ? "CHoCH reversal"
+    : sideways && (L ? pos <= 25 : pos >= 75) ? "Range-edge reversal"
+    : !sideways && msTrend === sgn ? (freshBos ? "BOS continuation" : "Trend pullback continuation") : "Candle-trigger setup";
+  // low confidence = barely passing score or 2+ warnings -> trade half size
+  const lowConfidence = score < cfg.minScore + 2 || warnings.length >= 2;
+  const pp = positionPlan(riskPct, lowConfidence, cfg);
+  if (!pp.ok) return { ...base, pass: false, rejected: `PRECAUTION: ${pp.why}` };
+  const out = {
+    ...base, setup,
+    entry: sig(price), sl: sig(sl), tp1: sig(tp1), tp2: sig(tp2),
+    rr_tp1: sig(Math.abs(tp1 - price) / risk, 3), risk_pct: sig(riskPct, 3), reward_pct: sig(rewardPct, 3),
+    position: pp.plan,
+  };
+  if (score < cfg.minScore) return { ...out, pass: false, rejected: `score ${score} below minimum ${cfg.minScore}` };
+  return { ...out, pass: true, rejected: null };
+}
+
+function evaluateSetup(a, opts = {}) {
+  const cfg = {
+    minScore: opts.minScore ?? 10, minRR: opts.minRR ?? 1.5, minRewardPct: opts.minRewardPct ?? 0.25,
+    // precautions
+    minSlAtr: opts.minSlAtr ?? 1.0,        // stop at least this many ATR away
+    minRelVol: opts.minRelVol ?? 0.5,      // skip dead volume
+    spikeAtr: opts.spikeAtr ?? 2.0,        // skip right after a spike candle (range in ATR)
+    maxChaseAtr: opts.maxChaseAtr ?? 0.8,  // do not chase past the confirmation close
+    riskPct: opts.riskPct ?? 2,            // % of account risked per trade
+    maxLeverage: opts.maxLeverage ?? 10,
+    market: opts.market ?? "futures",
+    symbol: opts.symbol ?? null,
+    stockPerps: opts.stockPerps ?? [],
+    usOpenGuardMin: opts.usOpenGuardMin ?? 15,
+  };
+  const long = scoreDirection(a, "long", cfg);
+  const short = scoreDirection(a, "short", cfg);
+  const passing = [long, short].filter((r) => r.pass).sort((x, y) => y.score - x.score);
+  return { signal: passing[0] || null, long, short };
+}
+// ===== TA END =====
+
+// =====================================================================
+// DATA LAYER (Binance first, Bybit fallback)
+// =====================================================================
+async function fetchJson(url) {
+  const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(15000) });
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`);
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${JSON.stringify(data).slice(0, 300)}`);
+  return data;
+}
+
+function normalizeSymbol(input) {
+  const s = String(input)
+    .trim()
+    .toUpperCase()
+    .replace(/:.*$/, "")
+    .replace(/\.P$/, "")
+    .replace(/[^A-Z0-9]/g, "");
+  if (!s) throw new Error("symbol is empty");
+  return /(USDT|USDC|FDUSD|BUSD)$/.test(s) ? s : `${s}USDT`;
+}
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length).fill(null);
+  let idx = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const k = idx++;
+      if (k >= items.length) break;
+      try {
+        out[k] = await fn(items[k], k);
+      } catch {
+        out[k] = null;
+      }
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+async function getTickers(market) {
+  const errs = [];
+  try {
+    const url = market === "futures" ? `${HOSTS.binanceFutures}/fapi/v1/ticker/24hr` : `${HOSTS.binanceSpot}/api/v3/ticker/24hr`;
+    const data = await fetchJson(url);
+    if (!Array.isArray(data)) throw new Error(JSON.stringify(data).slice(0, 200));
+    return {
+      source: `Binance ${market}`,
+      tickers: data.map((t) => ({
+        symbol: t.symbol, last: parseFloat(t.lastPrice), pct: parseFloat(t.priceChangePercent),
+        high: parseFloat(t.highPrice), low: parseFloat(t.lowPrice), quoteVol: parseFloat(t.quoteVolume),
+      })),
+    };
+  } catch (e) {
+    errs.push(`Binance: ${e.message}`);
+  }
+  try {
+    const category = market === "futures" ? "linear" : "spot";
+    const data = await fetchJson(`${HOSTS.bybit}/v5/market/tickers?category=${category}`);
+    const list = data?.result?.list;
+    if (!Array.isArray(list) || !list.length) throw new Error(JSON.stringify(data).slice(0, 200));
+    return {
+      source: `Bybit ${category} (Binance fallback)`,
+      tickers: list.map((t) => ({
+        symbol: t.symbol, last: parseFloat(t.lastPrice), pct: parseFloat(t.price24hPcnt) * 100,
+        high: parseFloat(t.highPrice24h), low: parseFloat(t.lowPrice24h), quoteVol: parseFloat(t.turnover24h),
+      })),
+    };
+  } catch (e) {
+    errs.push(`Bybit: ${e.message}`);
+  }
+  throw new Error(errs.join(" | "));
+}
+
+async function getTicker(symbol, market) {
+  try {
+    const url = market === "futures" ? `${HOSTS.binanceFutures}/fapi/v1/ticker/24hr?symbol=${symbol}` : `${HOSTS.binanceSpot}/api/v3/ticker/24hr?symbol=${symbol}`;
+    const t = await fetchJson(url);
+    return { pct: parseFloat(t.priceChangePercent), high: parseFloat(t.highPrice), low: parseFloat(t.lowPrice), quoteVol: parseFloat(t.quoteVolume) };
+  } catch {
+    /* try bybit */
+  }
+  try {
+    const category = market === "futures" ? "linear" : "spot";
+    const data = await fetchJson(`${HOSTS.bybit}/v5/market/tickers?category=${category}&symbol=${symbol}`);
+    const t = data?.result?.list?.[0];
+    if (!t) return null;
+    return { pct: parseFloat(t.price24hPcnt) * 100, high: parseFloat(t.highPrice24h), low: parseFloat(t.lowPrice24h), quoteVol: parseFloat(t.turnover24h) };
+  } catch {
+    return null;
+  }
+}
+
+async function getKlines(symbol, interval, limit, market) {
+  const errs = [];
+  try {
+    const url =
+      market === "futures"
+        ? `${HOSTS.binanceFutures}/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`
+        : `${HOSTS.binanceSpot}/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`;
+    const data = await fetchJson(url);
+    if (!Array.isArray(data) || !data.length) throw new Error(JSON.stringify(data).slice(0, 200));
+    return {
+      source: `Binance ${market}`,
+      candles: data.map((k) => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] })),
+    };
+  } catch (e) {
+    errs.push(`Binance: ${e.message}`);
+  }
+  try {
+    const bi = BYBIT_INTERVAL[interval];
+    if (!bi) throw new Error(`interval ${interval} not supported on Bybit fallback`);
+    const category = market === "futures" ? "linear" : "spot";
+    const data = await fetchJson(`${HOSTS.bybit}/v5/market/kline?category=${category}&symbol=${symbol}&interval=${bi}&limit=${limit}`);
+    const list = data?.result?.list;
+    if (!Array.isArray(list) || !list.length) throw new Error(JSON.stringify(data).slice(0, 200));
+    return {
+      source: `Bybit ${category} (Binance fallback)`,
+      candles: list.slice().reverse().map((k) => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] })),
+    };
+  } catch (e) {
+    errs.push(`Bybit: ${e.message}`);
+  }
+  throw new Error(`${symbol} ${interval}: ${errs.join(" | ")}`);
+}
+
+function toCsv(candles, intervalMs) {
+  const forming = lastOf(candles).t + intervalMs > Date.now();
+  const rows = candles.map((c, k) => `${fmt(c.t)},${c.o},${c.h},${c.l},${c.c},${c.v}${forming && k === candles.length - 1 ? ",FORMING" : ""}`);
+  return `time_utc,open,high,low,close,volume,flag\n${rows.join("\n")}`;
+}
+
+async function callGemini(prompt, temperature = 0.3, json = false) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) throw new Error("GEMINI_API_KEY Render mein set nahi hai.");
+  const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+  const geminiUrl = ["https://generativelanguage", ".googleapis.com", `/v1beta/models/${model}:generateContent`].join("");
+  const response = await fetch(geminiUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature, ...(json ? { responseMimeType: "application/json" } : {}) } }),
+    signal: AbortSignal.timeout(90000),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(`Gemini API Error (${response.status}): ${data?.error?.message || JSON.stringify(data)}`);
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const text = parts.map((p) => p.text || "").join("").trim();
+  return text || "Gemini se koi jawab nahi mila.";
+}
+
+function buildCoinPrompt({ sym, market, interval, source, all, ticker, csv, question, share_analysis, analysis }) {
+  let prompt = `You are an expert crypto technical analyst. Analyze the RAW candle data below INDEPENDENTLY. Calculate everything yourself from the data; do not assume anything that is not in the data.
+
+MARKET: ${sym} (${market}) | TIMEFRAME: ${interval} | SOURCE: ${source}
+CURRENT PRICE: ${lastOf(all).c}${ticker ? ` | 24h change: ${sig(ticker.pct, 4)}% | 24h high/low: ${ticker.high}/${ticker.low}` : ""}
+Candle rows are oldest -> newest, UTC. A row flagged FORMING is still open: use it only for the current price; run indicators and patterns on closed candles only.
+
+TASKS (show your key numbers, label them approximate where you computed them mentally):
+1. REGIME: Is this market SIDEWAYS/RANGING, TRENDING or in TRANSITION? Give evidence (range width in ATRs, EMA20/50 slope, number of EMA20 crosses, higher highs/lows or lower highs/lows, ADX if you can estimate). If sideways: range top / bottom / mid, and say whether to fade the edges or wait for a breakout.
+2. VOLATILITY: ATR(14) in price and % of price, is volatility expanding or contracting, average candle range %, any squeeze.
+3. SUPPORT/RESISTANCE: key levels with approximate number of touches; mark the nearest ones to current price.
+4. CANDLESTICK PATTERNS: in the last 5 closed candles (name, bullish/bearish, and whether context makes it meaningful).
+5. CHART PATTERNS: double top/bottom, head & shoulders, triangles, wedges, flags, channels, rectangles - with key levels, and status (forming / confirmed / failed).
+6. INDICATORS: EMA20/50/200 (if enough data), RSI(14) incl. any divergence, MACD direction, volume vs average (any volume spikes/absorption), Supertrend(10,3) direction, Stochastic RSI, session VWAP (UTC day) and volume-profile POC / value area if you can estimate them.
+7. TRENDLINES / LIQUIDITY / STRUCTURE: draw the most respected support and resistance trendlines (touch points, current line value, intact or broken); equal highs / equal lows and untaken swing highs/lows (buy-side / sell-side liquidity) and any recent liquidity sweep (wick beyond a level, close back inside); market structure - last BOS (break of structure) and CHoCH (change of character), and which level, if broken by a close, would flip structure next; unfilled fair value gaps near price; flags/pennants/other geometric shapes.
+8. TRADE PLAN: LONG, SHORT or NO TRADE. If a trade: entry zone, stop loss (justify with ATR/structure), TP1, TP2, approximate R:R, invalidation level, and what confirmation to wait for. If NO TRADE, say what would change your mind. Be critical - challenge weak setups and say clearly if edge is poor.
+Keep it concise (under ~700 words), no generic filler.`;
+
+  if (question) prompt += `\n\nEXTRA USER REQUEST: ${question}`;
+  if (share_analysis) {
+    prompt += `\n\nSECOND OPINION INPUT - the server computed the following (JSON). Compare with your own numbers and explicitly list where you DISAGREE and why:\n${JSON.stringify(analysis)}`;
+  }
+  prompt += `\n\nCANDLE DATA:\n${csv}`;
+  return prompt;
+}
+
+function serverFooter(a) {
+  const footer = {
+    note: "Server-side numbers for cross-checking the AI analysts (computed by code, not by an LLM)",
+    verdict: a.sideways.verdict, sideways_score: a.sideways.score, bias: a.trend.bias, structure: a.trend.structure,
+    atr14: a.volatility.atr14, atr_pct: a.volatility.atr_pct, volatility_regime: a.volatility.regime,
+    adx: a.indicators.adx.value, rsi14: a.indicators.rsi14,
+    range: a.sideways.range,
+    supports: a.support_resistance.supports.map((s) => s.level),
+    resistances: a.support_resistance.resistances.map((s) => s.level),
+    candle_patterns: a.candlestick_patterns.map((p) => `${p.pattern} (${p.bias}, ${p.candles_ago} ago)`),
+    chart_patterns: a.chart_patterns.map((p) => `${p.pattern} [${p.status}]`),
+    trendlines: { support: a.trendlines.support ? `${a.trendlines.support.direction}, now ${a.trendlines.support.line_now}, ${a.trendlines.support.status}` : null, resistance: a.trendlines.resistance ? `${a.trendlines.resistance.direction}, now ${a.trendlines.resistance.line_now}, ${a.trendlines.resistance.status}` : null },
+    liquidity: { above: a.liquidity.buy_side_pools_above.map((l) => `${l.level} (${l.kind})`), below: a.liquidity.sell_side_pools_below.map((l) => `${l.level} (${l.kind})`), recent_sweeps: a.liquidity.recent_sweeps_last10.map((x) => `${x.type} @${x.level}, ${x.candles_ago} ago`) },
+    market_structure: { trend: a.market_structure.current_trend, recent: a.market_structure.recent_events.slice(0, 3).map((e) => `${e.type} ${e.direction} @${e.broken_level}, ${e.candles_ago} ago`), next_if_close_above: a.market_structure.next_if_close_above, next_if_close_below: a.market_structure.next_if_close_below },
+    fair_value_gaps: a.fair_value_gaps.map((g) => `${g.type} ${g.zone.join("-")} (${g.status}, ${g.relation_to_price})`),
+  };
+  return footer;
+}
+
+// DeepSeek V3-0324 through OpenRouter (env: OPENROUTER_API_KEY, optional DEEPSEEK_MODEL)
+const DEEPSEEK_LABEL = "DeepSeek V3-0324";
+async function callDeepSeek(prompt, temperature = 0.3) {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey) throw new Error("OPENROUTER_API_KEY Render mein set nahi hai.");
+  const model = process.env.DEEPSEEK_MODEL?.trim() || "deepseek/deepseek-chat-v3-0324";
+  const url = ["https://openrouter", ".ai", "/api/v1/chat/completions"].join("");
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}`, "X-Title": "Gb Crypto MCP" },
+    body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], temperature, max_tokens: 3000 }),
+    signal: AbortSignal.timeout(120000),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data?.error) throw new Error(`DeepSeek API Error (${response.status}): ${data?.error?.message || JSON.stringify(data).slice(0, 300)}`);
+  const content = data?.choices?.[0]?.message?.content;
+  const text = (Array.isArray(content) ? content.map((p) => p?.text || "").join("") : String(content || "")).trim();
+  return text || "DeepSeek se koi jawab nahi mila.";
+}
+
+const intervalSchema = z.enum(INTERVALS);
+const marketSchema = z.enum(["spot", "futures"]);
+const textOut = (t) => ({ content: [{ type: "text", text: t }] });
+
+// =====================================================================
+// WATCHER: free 24/7 monitoring -> push notification (ntfy / Telegram)
+// =====================================================================
+const alertState = new Map(); // "SYMBOL|tf|dir" -> { at, candle }
+let cycleRunning = false;
+let lastCycle = null;
+const activeSignals = []; // { symbol, key, at } - alerts sent recently (max N open ideas at a time)
+function pruneActive(ttlMin) {
+  const cutoff = Date.now() - ttlMin * 60000;
+  for (let k = activeSignals.length - 1; k >= 0; k--) if (activeSignals[k].at < cutoff) activeSignals.splice(k, 1);
+}
+
+function watchConfig() {
+  const list = (v) => String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const num = (v, d) => { const x = parseFloat(v); return Number.isFinite(x) ? x : d; };
+  const gate = String(process.env.GEMINI_GATE || "soft").toLowerCase();
+  return {
+    symbols: list(process.env.WATCH_SYMBOLS).map(normalizeSymbol),
+    intervals: list(process.env.WATCH_INTERVALS || "5m,15m").filter((i) => INTERVALS.includes(i)),
+    market: process.env.WATCH_MARKET === "futures" ? "futures" : "spot",
+    topMovers: Math.max(0, Math.floor(num(process.env.WATCH_TOP_MOVERS, 0))),
+    minVolume: num(process.env.WATCH_MIN_VOLUME, 20000000),
+    minScore: num(process.env.WATCH_MIN_SCORE, 10),
+    minRR: num(process.env.WATCH_MIN_RR, 1.5),
+    minRewardPct: num(process.env.WATCH_MIN_REWARD_PCT, 0.25),
+    cooldownMin: num(process.env.WATCH_COOLDOWN_MIN, 60),
+    gate: ["off", "soft", "strict"].includes(gate) ? gate : "soft",
+    maxGeminiPerCycle: Math.floor(num(process.env.WATCH_MAX_GEMINI, 3)),
+    maxPairs: Math.floor(num(process.env.WATCH_MAX_PAIRS, 40)),
+    // DeepSeek second reviewer (needs OPENROUTER_API_KEY). DEEPSEEK_GATE = off | soft | strict
+    deepseekGate: (() => {
+      const g = String(process.env.DEEPSEEK_GATE || (process.env.OPENROUTER_API_KEY?.trim() ? "soft" : "off")).toLowerCase();
+      return process.env.OPENROUTER_API_KEY?.trim() && ["off", "soft", "strict"].includes(g) ? g : "off";
+    })(),
+    // precautions
+    riskPct: num(process.env.WATCH_RISK_PCT, 2),
+    minSlAtr: num(process.env.WATCH_MIN_SL_ATR, 1.0),
+    minRelVol: num(process.env.WATCH_MIN_REL_VOL, 0.5),
+    spikeAtr: num(process.env.WATCH_SPIKE_ATR, 2.0),
+    maxChaseAtr: num(process.env.WATCH_MAX_CHASE_ATR, 0.8),
+    maxLeverage: Math.max(1, Math.floor(num(process.env.WATCH_MAX_LEVERAGE, 10))),
+    maxActive: Math.max(1, Math.floor(num(process.env.WATCH_MAX_ACTIVE, 2))),
+    signalTtlMin: num(process.env.WATCH_SIGNAL_TTL_MIN, 120),
+    usOpenGuardMin: num(process.env.WATCH_US_OPEN_GUARD_MIN, 15),
+    stockPerps: list(process.env.WATCH_STOCK_PERPS || "MSTR,COIN,TSLA,NVDA,AAPL,AMZN,GOOGL,META,MSFT,HOOD,CRCL,SOXS,SOXL,QQQ,SPY").map((x) => x.toUpperCase()),
+  };
+}
+
+async function sendNotification(title, message, priority = 4) {
+  const sent = [];
+  const topic = process.env.NTFY_TOPIC?.trim();
+  if (topic) {
+    try {
+      const host = ["https://ntfy", ".sh"].join("");
+      const r = await fetch(host, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ topic, title, message, priority, tags: ["chart_with_upwards_trend"] }),
+        signal: AbortSignal.timeout(15000),
+      });
+      sent.push(r.ok ? "ntfy" : `ntfy failed (${r.status})`);
+    } catch (e) {
+      sent.push(`ntfy error: ${e.message}`);
+    }
+  }
+  const tgToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const tgChat = process.env.TELEGRAM_CHAT_ID?.trim();
+  if (tgToken && tgChat) {
+    try {
+      const host = ["https://api", ".telegram", ".org"].join("");
+      const r = await fetch(`${host}/bot${tgToken}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: tgChat, text: `${title}\n\n${message}` }),
+        signal: AbortSignal.timeout(15000),
+      });
+      sent.push(r.ok ? "telegram" : `telegram failed (${r.status})`);
+    } catch (e) {
+      sent.push(`telegram error: ${e.message}`);
+    }
+  }
+  if (!sent.length) sent.push("no notifier configured (set NTFY_TOPIC or TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)");
+  return sent;
+}
+
+async function aiConfirm(provider, sg, all, intervalMs) {
+  const prompt = `You are a strict, skeptical crypto trade reviewer. A rule-based scanner proposes the trade below. Judge it INDEPENDENTLY from the raw candles (oldest -> newest, UTC; a row flagged FORMING is still open).
+
+PROPOSED: ${sg.direction.toUpperCase()} ${sg.symbol} (${sg.market}) on ${sg.interval}
+entry ${sg.entry}, stop ${sg.sl}, TP1 ${sg.tp1}, TP2 ${sg.tp2}, R:R to TP1 ${sg.rr_tp1}
+Scanner reasons: ${sg.reasons.join("; ")}
+Scanner warnings: ${sg.warnings.join("; ") || "none"}
+
+Reply with ONLY a JSON object: {"verdict":"APPROVE" or "REJECT","confidence":0-100,"reason":"max 30 words","key_risk":"max 15 words"}.
+REJECT if the stop is badly placed, the target is blocked by nearby structure, the move is already extended or late, or the setup contradicts the candles.
+ALSO REJECT if any of these precautions fail: no closed candle confirming the direction; price sits mid-range inside a Bollinger squeeze or on dead volume without a volume breakout; a spike candle (>2 ATR) just printed; the stop is tighter than about 1 ATR or sits inside obvious liquidity (equal highs/lows, just beyond a recent wick); the entry chases price far beyond the trigger candle.
+
+${toCsv(all.slice(-120), intervalMs)}`;
+  const text = provider === "deepseek" ? await callDeepSeek(prompt, 0.2) : await callGemini(prompt, 0.2, true);
+  const m = text.match(/\{[\s\S]*\}/);
+  const j = JSON.parse(m ? m[0] : text);
+  return {
+    verdict: String(j.verdict || "").toUpperCase().includes("APPROVE") ? "APPROVE" : "REJECT",
+    confidence: Number.isFinite(Number(j.confidence)) ? Number(j.confidence) : null,
+    reason: String(j.reason || "").slice(0, 300),
+    key_risk: String(j.key_risk || "").slice(0, 200),
+  };
+}
+const geminiConfirm = (sg, all, intervalMs) => aiConfirm("gemini", sg, all, intervalMs);
+const deepseekConfirm = (sg, all, intervalMs) => aiConfirm("deepseek", sg, all, intervalMs);
+
+function formatSignal(sg) {
+  const lines = [
+    `${sg.symbol} ${sg.interval} (${sg.market}) - ${sg.setup}`,
+    `Entry ~${sg.entry} | SL ${sg.sl} (${sg.risk_pct}% risk)`,
+    `TP1 ${sg.tp1} (${sg.rr_tp1}R, +${sg.reward_pct}%) | TP2 ${sg.tp2}`,
+    `Score ${sg.score} | closed candle ${sg.candle} UTC`,
+    `Why: ${sg.reasons.slice(0, 5).join("; ")}`,
+  ];
+  if (sg.warnings.length) lines.push(`Watch out: ${sg.warnings.slice(0, 3).join("; ")}`);
+  if (sg.position) {
+    const p = sg.position;
+    lines.push(`Size: risk ${p.account_risk_pct}% of account -> position ${p.notional_x_account}x account, ${p.suggested_leverage ? `leverage ~${p.suggested_leverage}x ${p.margin_mode}` : p.leverage} (${p.note})`);
+  }
+  lines.push("Rules: enter only on a confirming closed candle, SL on the exchange, max 2 open ideas, no chasing.");
+  if (sg.deepseek) {
+    lines.push(`${DEEPSEEK_LABEL}: ${sg.deepseek.verdict}${sg.deepseek.confidence != null ? ` (${sg.deepseek.confidence}%)` : ""}${sg.deepseek.reason ? ` - ${sg.deepseek.reason}` : ""}${sg.deepseek.key_risk ? ` | Risk: ${sg.deepseek.key_risk}` : ""}`);
+  }
+  if (sg.gemini) {
+    lines.push(`Gemini: ${sg.gemini.verdict}${sg.gemini.confidence != null ? ` (${sg.gemini.confidence}%)` : ""}${sg.gemini.reason ? ` - ${sg.gemini.reason}` : ""}${sg.gemini.key_risk ? ` | Risk: ${sg.gemini.key_risk}` : ""}`);
+  }
+  lines.push("Signal only, not financial advice. Verify the chart and size your position before entering.");
+  return lines.join("\n");
+}
+
+async function runWatchCycle({ dry = false } = {}) {
+  const cfg = watchConfig();
+  const t0 = Date.now();
+  const summary = { started: new Date(t0).toISOString(), dry, market: cfg.market, intervals: cfg.intervals, symbols: [], checked: 0, signals: [], notified: [], skipped: [], errors: [] };
+  lastCycle = summary;
+  if (!cfg.intervals.length) { summary.errors.push("WATCH_INTERVALS has no valid interval"); return summary; }
+
+  const symbols = [...cfg.symbols];
+  if (cfg.topMovers > 0) {
+    try {
+      const { tickers } = await getTickers(cfg.market);
+      const movers = tickers
+        .filter((t) => t.symbol.endsWith("USDT") && !STABLE_BASES.has(t.symbol.slice(0, -4)) && t.quoteVol >= cfg.minVolume && Number.isFinite(t.pct))
+        .sort((a, b) => Math.abs(b.pct) - Math.abs(a.pct))
+        .slice(0, cfg.topMovers)
+        .map((t) => t.symbol);
+      for (const s of movers) if (!symbols.includes(s)) symbols.push(s);
+    } catch (e) {
+      summary.errors.push(`top movers: ${e.message}`);
+    }
+  }
+  if (!symbols.length) { summary.errors.push("Nothing to watch: set WATCH_SYMBOLS (comma separated) and/or WATCH_TOP_MOVERS"); return summary; }
+  summary.symbols = symbols;
+
+  const pairs = [];
+  for (const s of symbols) for (const iv of cfg.intervals) pairs.push({ s, iv });
+  pairs.splice(cfg.maxPairs);
+
+  const evals = await mapLimit(pairs, 5, async ({ s, iv }) => {
+    try {
+      const { candles } = await getKlines(s, iv, 300, cfg.market);
+      const a = analyzeCandles(candles, INTERVAL_MS[iv]);
+      return { s, iv, a, ev: evaluateSetup(a, { ...cfg, symbol: s }), candles };
+    } catch (e) {
+      summary.errors.push(`${s} ${iv}: ${e.message}`);
+      return null;
+    }
+  });
+  summary.checked = evals.filter(Boolean).length;
+
+  const candidates = [];
+  for (const r of evals) {
+    if (!r || !r.ev.signal) continue;
+    const signal = { symbol: r.s, interval: r.iv, market: cfg.market, candle: r.a.meta.last_closed_candle, ...r.ev.signal };
+    const key = `${r.s}|${r.iv}|${signal.direction}`;
+    const prev = alertState.get(key);
+    if (prev && (prev.candle === signal.candle || Date.now() - prev.at < cfg.cooldownMin * 60000)) {
+      summary.skipped.push(`${key} (cooldown / same candle)`);
+      continue;
+    }
+    candidates.push({ key, signal, r });
+  }
+  candidates.sort((x, y) => y.signal.score - x.signal.score);
+  summary.signals = candidates.map((c) => ({ key: c.key, setup: c.signal.setup, score: c.signal.score, entry: c.signal.entry, sl: c.signal.sl, tp1: c.signal.tp1 }));
+  if (dry) { summary.durationMs = Date.now() - t0; return summary; }
+
+  let geminiCalls = 0, deepseekCalls = 0;
+  for (const c of candidates) {
+    const { signal, r } = c;
+    // precaution: max N open ideas at a time, and never two ideas on the same coin
+    pruneActive(cfg.signalTtlMin);
+    if (activeSignals.length >= cfg.maxActive) { summary.skipped.push(`${c.key} (max ${cfg.maxActive} open ideas already - wait for them to finish)`); continue; }
+    if (activeSignals.some((x) => x.symbol === signal.symbol)) { summary.skipped.push(`${c.key} (idea on ${signal.symbol} already open)`); continue; }
+
+    let g = null, d = null;
+    if (cfg.gate !== "off") {
+      if (geminiCalls < cfg.maxGeminiPerCycle) {
+        geminiCalls++;
+        try { g = await geminiConfirm(signal, r.candles, INTERVAL_MS[r.iv]); }
+        catch (e) { g = { verdict: "ERROR", reason: e.message.slice(0, 200) }; }
+      } else g = { verdict: "SKIPPED", reason: "Gemini call limit per cycle reached" };
+    }
+    if (cfg.deepseekGate !== "off") {
+      if (deepseekCalls < cfg.maxGeminiPerCycle) {
+        deepseekCalls++;
+        try { d = await deepseekConfirm(signal, r.candles, INTERVAL_MS[r.iv]); }
+        catch (e) { d = { verdict: "ERROR", reason: e.message.slice(0, 200) }; }
+      } else d = { verdict: "SKIPPED", reason: "DeepSeek call limit per cycle reached" };
+    }
+    signal.gemini = g;
+    signal.deepseek = d;
+    const isBlocked = (v, gate) => v && (v.verdict === "REJECT" || (gate === "strict" && v.verdict !== "APPROVE"));
+    const blockedByG = isBlocked(g, cfg.gate), blockedByD = isBlocked(d, cfg.deepseekGate);
+    if (blockedByG || blockedByD) {
+      const why = [blockedByG ? `Gemini ${g.verdict}: ${g.reason || ""}` : null, blockedByD ? `${DEEPSEEK_LABEL} ${d.verdict}: ${d.reason || ""}` : null].filter(Boolean).join(" | ");
+      summary.skipped.push(`${c.key} (${why})`);
+      alertState.set(c.key, { at: 0, candle: signal.candle });
+      continue;
+    }
+    const sent = await sendNotification(`${signal.direction.toUpperCase()} ${signal.symbol} ${signal.interval}`, formatSignal(signal), signal.score >= cfg.minScore + 3 ? 5 : 4);
+    alertState.set(c.key, { at: Date.now(), candle: signal.candle });
+    activeSignals.push({ symbol: signal.symbol, key: c.key, at: Date.now() });
+    summary.notified.push({ key: c.key, score: signal.score, via: sent, gemini: g ? g.verdict : "off", deepseek: d ? d.verdict : "off" });
+  }
+  summary.durationMs = Date.now() - t0;
+  return summary;
+}
+
+const keyOk = (req) => {
+  const k = process.env.CRON_KEY?.trim();
+  return !!k && String(req.query.key || "") === k;
+};
+
+// Call this every 5 min from a free cron service (e.g. cron-job.org). It also keeps a sleeping Render free instance awake.
+app.get("/cron", async (req, res) => {
+  if (!keyOk(req)) return res.status(401).json({ error: "bad or missing key (set CRON_KEY env var, then call /cron?key=YOURKEY)" });
+  if (req.query.status === "1") return res.json({ running: cycleRunning, last: lastCycle });
+  if (req.query.dry === "1") {
+    try { return res.json(await runWatchCycle({ dry: true })); } catch (e) { return res.status(500).json({ error: e.message }); }
+  }
+  if (cycleRunning) return res.json({ status: "busy - previous cycle still running" });
+  cycleRunning = true;
+  res.json({ status: "started" });
+  runWatchCycle().catch((e) => console.error("watch cycle error:", e.message)).finally(() => { cycleRunning = false; });
+});
+
+app.get("/notify-test", async (req, res) => {
+  if (!keyOk(req)) return res.status(401).json({ error: "bad or missing key" });
+  res.json({ sent: await sendNotification("Gb server test", "Notification channel works. Real trade alerts will look like this.", 3) });
+});
+
+if (process.env.WATCH_AUTORUN === "true") {
+  const everySec = Math.max(60, parseInt(process.env.WATCH_EVERY_SEC || "300", 10) || 300);
+  setInterval(() => {
+    if (cycleRunning) return;
+    cycleRunning = true;
+    runWatchCycle().catch((e) => console.error("watch cycle error:", e.message)).finally(() => { cycleRunning = false; });
+  }, everySec * 1000);
+  console.log(`Watcher autorun every ${everySec}s`);
+}
+
+
+// =====================================================================
+// MCP ENDPOINT
+// =====================================================================
+app.all("/mcp", async (req, res) => {
+  const server = new McpServer({ name: "Gemini-Binance-MCP", version: "3.1.0" });
+
+  // 1. Top movers by % (24h change OR last-N-candles change on chosen timeframe)
+  server.tool(
+    "scan_binance_top_movers",
+    "Top movers ranked by % change (not by volume). rank_by='24h' uses 24h % change; rank_by='window' ranks by % change over the last N candles of the chosen interval (e.g. interval=5m, window_candles=12 = last hour). Each result includes a brief chart analysis (trend/sideways verdict, ADX, RSI, ATR%, nearest S/R, patterns). Use analyze_coin for full detail.",
+    {
+      limit: z.number().int().min(1).max(25).optional().describe("How many coins to return (default 10)"),
+      interval: intervalSchema.optional().describe("Timeframe for candles/brief analysis (default 15m). Supports 1m,3m,5m,15m,30m,1h,2h,4h,6h,8h,12h,1d,3d,1w,1M"),
+      direction: z.enum(["both", "gainers", "losers"]).optional().describe("both = biggest absolute move (default), gainers, or losers"),
+      market: marketSchema.optional().describe("spot (default) or futures (USDT-M perpetuals)"),
+      rank_by: z.enum(["24h", "window"]).optional().describe("24h = 24h % change (default). window = % change over last window_candles candles of `interval`"),
+      window_candles: z.number().int().min(1).max(100).optional().describe("Only for rank_by=window. Default 12"),
+      min_volume_usdt: z.number().optional().describe("Min 24h quote volume in USDT to avoid illiquid junk (default 10,000,000)"),
+    },
+    async ({ limit = 10, interval = "15m", direction = "both", market = "spot", rank_by = "24h", window_candles = 12, min_volume_usdt = 10000000 }) => {
+      try {
+        const { source, tickers } = await getTickers(market);
+        const eligible = tickers.filter(
+          (t) => t.symbol.endsWith("USDT") && !STABLE_BASES.has(t.symbol.slice(0, -4)) && t.quoteVol >= min_volume_usdt && Number.isFinite(t.pct)
+        );
+        if (!eligible.length) return textOut(`No USDT pairs pass the filter (min volume ${min_volume_usdt}). Lower min_volume_usdt.`);
+
+        const dirOk = (v) => (direction === "gainers" ? v > 0 : direction === "losers" ? v < 0 : true);
+        const cmp = (get) => (a, b) =>
+          direction === "gainers" ? get(b) - get(a) : direction === "losers" ? get(a) - get(b) : Math.abs(get(b)) - Math.abs(get(a));
+
+        let picked;
+        if (rank_by === "24h") {
+          const cand = eligible.filter((t) => dirOk(t.pct)).sort(cmp((t) => t.pct)).slice(0, limit);
+          picked = (await mapLimit(cand, 5, async (t) => ({ t, k: await getKlines(t.symbol, interval, 150, market), windowPct: null }))).filter(Boolean);
+        } else {
+          const pool = [...eligible].sort((a, b) => b.quoteVol - a.quoteVol).slice(0, 40);
+          const fetched = (await mapLimit(pool, 6, async (t) => ({ t, k: await getKlines(t.symbol, interval, 150, market) }))).filter(Boolean);
+          for (const f of fetched) {
+            const cs = f.k.candles;
+            const idx = cs.length - 1 - window_candles;
+            f.windowPct = idx >= 0 ? (lastOf(cs).c / cs[idx].c - 1) * 100 : null;
+          }
+          picked = fetched.filter((f) => f.windowPct !== null && dirOk(f.windowPct)).sort(cmp((f) => f.windowPct)).slice(0, limit);
+        }
+
+        const intervalMs = INTERVAL_MS[interval];
+        const results = picked.map((f, k) => {
+          let brief = null;
+          try {
+            brief = briefOf(analyzeCandles(f.k.candles, intervalMs));
+          } catch (e) {
+            brief = { error: e.message };
+          }
+          return {
+            rank: k + 1,
+            symbol: f.t.symbol,
+            price: sig(f.t.last),
+            change24hPercent: sig(f.t.pct, 4),
+            ...(f.windowPct !== null ? { [`change_last_${window_candles}x${interval}_percent`]: sig(f.windowPct, 4) } : {}),
+            volume24hUSDT: Math.round(f.t.quoteVol),
+            brief,
+          };
+        });
+
+        const out = {
+          source, market, interval,
+          ranking: rank_by === "24h" ? "24h % change" : `% change over last ${window_candles} x ${interval} candles (pool = top 40 by volume)`,
+          direction, min_volume_usdt,
+          eligible_pairs: eligible.length,
+          results,
+          next_step: "Call analyze_coin(symbol, interval) for full chart analysis of any of these.",
+        };
+        return textOut(JSON.stringify(out, null, 1));
+      } catch (err) {
+        return textOut(`Market Scanner Error: ${err.message}`);
+      }
+    }
+  );
+
+  // 2. Full analysis of one coin on any timeframe
+  server.tool(
+    "analyze_coin",
+    "Fetch candles for ONE coin (name like 'ZEC', 'zecusdt', 'BTC/USDT') on ANY timeframe and compute: trend/bias, sideways detector (with range bounds), ATR + volatility regime, volume spikes, EMA20/50/200, RSI, MACD, ADX, Bollinger, support/resistance clusters, swing structure, fibonacci, RSI divergence, candlestick patterns (last 5 candles), chart patterns (double/triple top-bottom, H&S, triangles, wedges, channels, range, flags/pennants, broadening), auto trendlines (support/resistance line with touches, current value, broken/intact), liquidity (equal highs/lows, untaken swing pools, recent sweeps), market structure (BOS / CHoCH events and the levels that would trigger the next one), fair value gaps, Supertrend, StochRSI, session VWAP and volume profile (POC/value area). Chart patterns are heuristic. Also returns raw OHLCV candles so you can inspect the chart yourself.",
+    {
+      symbol: z.string().describe("Coin name or pair, e.g. ZEC, ZECUSDT, btc/usdt"),
+      interval: intervalSchema.optional().describe("Timeframe (default 15m): 1m,3m,5m,15m,30m,1h,2h,4h,6h,8h,12h,1d,3d,1w,1M"),
+      candles: z.number().int().min(50).max(1000).optional().describe("How many candles to fetch & analyze (default 300; use >=210 so EMA200 works)"),
+      market: marketSchema.optional().describe("spot (default) or futures"),
+      show_candles: z.number().int().min(0).max(1000).optional().describe("How many of the latest raw candles to return as CSV (default 150, 0 = none)"),
+    },
+    async ({ symbol, interval = "15m", candles = 300, market = "spot", show_candles = 150 }) => {
+      try {
+        const sym = normalizeSymbol(symbol);
+        const intervalMs = INTERVAL_MS[interval];
+        const [{ source, candles: all }, ticker] = await Promise.all([getKlines(sym, interval, candles, market), getTicker(sym, market)]);
+        const analysis = analyzeCandles(all, intervalMs);
+        const head = {
+          symbol: sym, interval, market, data_source: source,
+          ticker_24h: ticker ? { change_pct: sig(ticker.pct, 4), high: sig(ticker.high), low: sig(ticker.low), quote_volume_usdt: Math.round(ticker.quoteVol) } : null,
+          ...analysis,
+        };
+        const content = [{ type: "text", text: JSON.stringify(head, null, 1) }];
+        if (show_candles > 0) {
+          const slice = all.slice(-show_candles);
+          content.push({ type: "text", text: `RAW CANDLES (${slice.length}, oldest -> newest, UTC)\n${toCsv(slice, intervalMs)}` });
+        }
+        return { content };
+      } catch (err) {
+        return textOut(`Analyze Error: ${err.message}`);
+      }
+    }
+  );
+
+  // 3. Gemini analyses the SAME raw candles independently (cross-check)
+  server.tool(
+    "ask_gemini_about_coin",
+    "Server fetches raw candles for a coin/timeframe and sends them to Gemini, which must calculate everything itself (ATR, volatility, support/resistance, candle patterns, chart patterns, sideways vs trending) and give a trade plan. By default Gemini does NOT see this server's own calculations (independent second opinion). A short server-side summary is appended after Gemini's answer for comparison.",
+    {
+      symbol: z.string().describe("Coin name or pair, e.g. ZEC, ZECUSDT"),
+      interval: intervalSchema.optional().describe("Timeframe (default 15m)"),
+      candles: z.number().int().min(50).max(1000).optional().describe("Candles sent to Gemini (default 300)"),
+      market: marketSchema.optional().describe("spot (default) or futures"),
+      question: z.string().optional().describe("Extra question/instruction for Gemini (e.g. 'only scalp setups', 'I hold a long from 710')"),
+      share_analysis: z.boolean().optional().describe("true = also give Gemini the server's computed analysis and ask it to point out disagreements (default false = independent)"),
+    },
+    async ({ symbol, interval = "15m", candles = 300, market = "spot", question, share_analysis = false }) => {
+      try {
+        const sym = normalizeSymbol(symbol);
+        const intervalMs = INTERVAL_MS[interval];
+        const [{ source, candles: all }, ticker] = await Promise.all([getKlines(sym, interval, candles, market), getTicker(sym, market)]);
+        const analysis = analyzeCandles(all, intervalMs);
+        const csv = toCsv(all, intervalMs);
+
+        const prompt = buildCoinPrompt({ sym, market, interval, source, all, ticker, csv, question, share_analysis, analysis });
+
+        const gemini = await callGemini(prompt, 0.3);
+        const a = analysis;
+        const footer = serverFooter(a);
+        return {
+          content: [
+            { type: "text", text: `GEMINI ANALYSIS (${sym} ${interval}, ${all.length} candles, independent=${!share_analysis}):\n\n${gemini}` },
+            { type: "text", text: JSON.stringify(footer, null, 1) },
+          ],
+        };
+      } catch (err) {
+        return textOut(`Gemini Coin Analysis Error: ${err.message}`);
+      }
+    }
+  );
+
+  // 4. Read-Only Binance Account Balance Check (unchanged)
+  server.tool(
+    "get_binance_balance",
+    "Check available balances in Binance Spot wallet using Read-Only API key",
+    {},
+    async () => {
+      try {
+        const apiKey = process.env.BINANCE_API_KEY?.trim();
+        const apiSecret = process.env.BINANCE_API_SECRET?.trim();
+        if (!apiKey || !apiSecret) {
+          return textOut("Error: BINANCE_API_KEY ya BINANCE_API_SECRET Render mein set nahi hai.");
+        }
+
+        const apiHost = ["https://api", ".binance", ".com"].join("");
+        const query = `timestamp=${Date.now()}`;
+        const signature = crypto.createHmac("sha256", apiSecret).update(query).digest("hex");
+        const accountUrl = `${apiHost}/api/v3/account?${query}&signature=${signature}`;
+
+        const r = await fetch(accountUrl, { headers: { "X-MBX-APIKEY": apiKey } });
+        const data = await r.json();
+        if (!r.ok) {
+          return textOut(`Binance Account Error (${r.status}): ${JSON.stringify(data)}`);
+        }
+
+        const balances = (data.balances || []).filter((b) => parseFloat(b.free) > 0 || parseFloat(b.locked) > 0);
+        return textOut(JSON.stringify(balances, null, 2));
+      } catch (err) {
+        return textOut(`Balance Error: ${err.message}`);
+      }
+    }
+  );
+
+  // 5. Free-form Gemini reasoning (unchanged behaviour)
+  server.tool(
+    "ask_gemini",
+    "Ask Google Gemini for market structure analysis, SL/TP levels, and debate with Claude",
+    { prompt: z.string().describe("Market data and Claude's arguments for Gemini to analyze") },
+    async ({ prompt }) => {
+      try {
+        return textOut(await callGemini(prompt, 0.4));
+      } catch (err) {
+        return textOut(err.message.startsWith("Gemini API Error") || err.message.startsWith("GEMINI_API_KEY") ? `Error: ${err.message}` : `Gemini Server Error: ${err.message}`);
+      }
+    }
+  );
+
+  // 3b. DeepSeek V3-0324 analyses the SAME raw candles independently (second cross-check)
+  server.tool(
+    "ask_deepseek_about_coin",
+    `Same as ask_gemini_about_coin but the independent analyst is ${DEEPSEEK_LABEL} (via OpenRouter). Server fetches raw candles, DeepSeek calculates everything itself and gives a trade plan. A short server-side summary is appended for comparison.`,
+    {
+      symbol: z.string().describe("Coin name or pair, e.g. ZEC, ZECUSDT"),
+      interval: intervalSchema.optional().describe("Timeframe (default 15m)"),
+      candles: z.number().int().min(50).max(1000).optional().describe("Candles sent to DeepSeek (default 300)"),
+      market: marketSchema.optional().describe("spot (default) or futures"),
+      question: z.string().optional().describe("Extra question/instruction for DeepSeek"),
+      share_analysis: z.boolean().optional().describe("true = also give DeepSeek the server's computed analysis and ask it to point out disagreements (default false = independent)"),
+    },
+    async ({ symbol, interval = "15m", candles = 300, market = "spot", question, share_analysis = false }) => {
+      try {
+        const sym = normalizeSymbol(symbol);
+        const intervalMs = INTERVAL_MS[interval];
+        const [{ source, candles: all }, ticker] = await Promise.all([getKlines(sym, interval, candles, market), getTicker(sym, market)]);
+        const analysis = analyzeCandles(all, intervalMs);
+        const csv = toCsv(all, intervalMs);
+        const prompt = buildCoinPrompt({ sym, market, interval, source, all, ticker, csv, question, share_analysis, analysis });
+        const answer = await callDeepSeek(prompt, 0.3);
+        return {
+          content: [
+            { type: "text", text: `${DEEPSEEK_LABEL.toUpperCase()} ANALYSIS (${sym} ${interval}, ${all.length} candles, independent=${!share_analysis}):\n\n${answer}` },
+            { type: "text", text: JSON.stringify(serverFooter(analysis), null, 1) },
+          ],
+        };
+      } catch (err) {
+        return textOut(`DeepSeek Coin Analysis Error: ${err.message}`);
+      }
+    }
+  );
+
+  // 5b. Free-form DeepSeek reasoning
+  server.tool(
+    "ask_deepseek",
+    `Ask ${DEEPSEEK_LABEL} (via OpenRouter) for market structure analysis, SL/TP levels, and to debate with Claude and Gemini`,
+    { prompt: z.string().describe("Market data and arguments for DeepSeek to analyze") },
+    async ({ prompt }) => {
+      try {
+        return textOut(await callDeepSeek(prompt, 0.4));
+      } catch (err) {
+        return textOut(err.message.startsWith("DeepSeek API Error") || err.message.startsWith("OPENROUTER_API_KEY") ? `Error: ${err.message}` : `DeepSeek Server Error: ${err.message}`);
+      }
+    }
+  );
+
+  // 6. Rule-based setup check (same engine as the background watcher, no notification)
+  server.tool(
+    "check_trade_setups",
+    "Run the rule-based trade-setup engine (the same one the background watcher uses) on coins/timeframes right now. Returns a signal (direction, entry, SL, TP1/TP2, R:R, reasons) or the reason there is none. Does NOT send notifications. symbols/intervals default to WATCH_SYMBOLS / WATCH_INTERVALS.",
+    {
+      symbols: z.array(z.string()).optional().describe("e.g. ['ZEC','BTC']"),
+      intervals: z.array(intervalSchema).optional().describe("e.g. ['5m','15m']"),
+      market: marketSchema.optional().describe("spot or futures (default WATCH_MARKET or spot)"),
+    },
+    async ({ symbols, intervals, market }) => {
+      try {
+        const cfg = watchConfig();
+        const syms = (symbols && symbols.length ? symbols.map(normalizeSymbol) : cfg.symbols);
+        if (!syms.length) return textOut("Give symbols, or set WATCH_SYMBOLS on the server.");
+        const ivs = intervals && intervals.length ? intervals : cfg.intervals;
+        const mk = market || cfg.market;
+        const pairs = [];
+        for (const s of syms) for (const iv of ivs) pairs.push({ s, iv });
+        pairs.splice(20);
+        const res = await mapLimit(pairs, 5, async ({ s, iv }) => {
+          try {
+            const { candles } = await getKlines(s, iv, 300, mk);
+            const a = analyzeCandles(candles, INTERVAL_MS[iv]);
+            const ev = evaluateSetup(a, { ...cfg, symbol: s, market: mk });
+            const brief = (x) => ({ score: x.score, rejected: x.rejected });
+            return {
+              symbol: s, interval: iv, regime: a.sideways.verdict, last_closed_candle: a.meta.last_closed_candle,
+              signal: ev.signal ? { ...ev.signal } : null,
+              long: brief(ev.long), short: brief(ev.short),
+            };
+          } catch (e) {
+            return { symbol: s, interval: iv, error: e.message };
+          }
+        });
+        return textOut(JSON.stringify({ market: mk, min_score: cfg.minScore, results: res.filter(Boolean) }, null, 1));
+      } catch (err) {
+        return textOut(`Setup Check Error: ${err.message}`);
+      }
+    }
+  );
+
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  await server.connect(transport);
+  await transport.handleRequest(req, res, req.body);
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`MCP Server running on port ${PORT}`));
